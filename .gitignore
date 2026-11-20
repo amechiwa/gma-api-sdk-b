@@ -1,0 +1,12 @@
+skills-lock.json
+.claude
+.env
+.gma-session.json
+.gma-session.json.tmp
+.example-build/
+node_modules/
+temp/
+*.json
+.gopay-session*
+*.backup
+*.zip

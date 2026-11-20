@@ -1,0 +1,97 @@
+Copyright (c) 2023 Chiwa Workspace
+
++abuses@chiwa.id
++dmca@chiwa.id
+
+This License Agreement ("Agreement") governs the use of the Software and all
+its components. By accessing, installing, copying, or using the Software, the
+Client irrevocably agrees to be legally bound by all terms set forth herein.
+
+1. DEFINITIONS
+
+- "Maintainer" refers to Chiwa Workspace as the sole copyright holder and
+  licensor of the Software.
+- "Client" refers to the specific legal entity or individual explicitly
+  authorized by the Maintainer.
+- "Software" refers to the application, including its source code, binaries,
+  and all related materials.
+- "Module" / "Submodule" refers to any internal component, library, or package
+  forming part of the Software.
+
+2. GRANT OF LICENSE (STRICTLY LIMITED)
+
+- The Maintainer grants the Client a non-exclusive, non-transferable,
+  non-sublicensable, revocable license to use the Software strictly within the
+  scope explicitly defined in the contractual agreement.
+- No ownership rights are granted under any circumstances. All rights not
+  expressly granted are reserved by the Maintainer.
+
+3. ABSOLUTE RESTRICTIONS (NON-NEGOTIABLE)
+
+The Client is strictly and unequivocally prohibited from:
+
+- Selling, reselling, or commercially distributing the Software in any form.
+- Sublicensing, leasing, renting, or otherwise granting access rights to any
+  third party.
+- Transferring, assigning, or reassigning this license to another party,
+  whether permanently or temporarily.
+- Rebranding, white-labeling, or representing the Software as their own
+  product.
+- Sharing access, source code, or compiled versions of the Software outside
+  the authorized scope.
+
+These restrictions apply in whole or in part, directly or indirectly, and
+through any intermediary.
+
+Any attempt to circumvent these restrictions, whether technical, contractual,
+or otherwise, shall be considered a material breach of this Agreement.
+
+4. ATTRIBUTION
+
+- All copies or permitted uses of the Software must retain this License
+  Agreement and all copyright notices.
+- Removal, alteration, or concealment of ownership attribution is strictly
+  prohibited.
+
+5. SUPPORT AND MAINTENANCE
+
+- Support, updates, and maintenance are provided strictly in accordance with
+  the contractual agreement.
+- The Maintainer has no obligation whatsoever to provide support beyond the
+  agreed terms.
+
+6. MODULES AND SUBMODULES
+
+- Certain modules or submodules may be subject to separate or additional
+  license terms.
+- In the event of any inconsistency, the most restrictive terms shall prevail.
+- Unauthorized use, modification, or extraction of modules is strictly
+  prohibited.
+
+7. MODIFICATION AND REVERSE ENGINEERING
+
+- The Client is strictly prohibited from modifying, adapting,
+  reverse-engineering, decompiling, disassembling, or attempting to derive the
+  source code of the Software without prior written consent.
+- Any such action will be treated as a serious violation of intellectual
+  property rights.
+
+8. PROHIBITED USES
+
+- Any use beyond the contractual scope.
+- Any unlawful, harmful, or abusive use.
+- Any use that attempts to exploit, replicate, or compete with the Software's
+  core functionality.
+
+9. ENFORCEMENT AND LEGAL CONSEQUENCES
+
+- Any violation of this Agreement will result in immediate and automatic
+  termination of all granted rights, without prior notice.
+- The Maintainer reserves the right to pursue legal action, damages, and
+  injunctive relief to the fullest extent permitted by law.
+
+10. LIMITATION OF LIABILITY
+
+- The Software is provided "AS IS", without warranties of any kind.
+- The Maintainer shall not be liable for any damages arising from the use or
+  inability to use the Software.
