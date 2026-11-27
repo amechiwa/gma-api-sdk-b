@@ -37,6 +37,7 @@ const (
 	DefaultOutlet            = "*"
 	DefaultTimeout           = 30 * time.Second
 	maxQRISAmount            = 10_000_000
+	topupWebviewAgent        = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1"
 	authClientID             = "gopay:gopay-merchant:mobile"
 	authClientSecret         = "BnJ7nRdpAQsnfRU0PzlyXpGWKvpK16"
 	customerWebUserAgent     = "Mozilla/5.0 (Linux; Android 13; 2201117TY Build/TKQ1.221114.001; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/155.0.8059.43 Mobile Safari/537.36 GoPayWebkit/0.6.0"
@@ -1257,6 +1258,35 @@ type TransferFeeOptions struct {
 	DestinationIDType  string
 	AccountID          string
 	CompanyCode        string
+}
+
+// TopupOptions describes a virtual-account top-up to a GoPay recipient.
+// Amount is expressed in whole IDR and BankCode is the channel token returned
+// by the top-up landing response.
+type TopupOptions struct {
+	PhoneNumber    string
+	Amount         int64
+	BankCode       string
+	IdempotencyKey string
+}
+
+// TopupSettingsOptions selects a virtual-account channel and recipient for
+// the top-up settings request.
+type TopupSettingsOptions struct {
+	DestinationID   string
+	DestinationType string
+	BankCode        string
+	PhoneNumber     string
+}
+
+// TopupFeeOptions selects the virtual-account channel and destination for a
+// top-up fee request.
+type TopupFeeOptions struct {
+	DestinationID   string
+	DestinationType string
+	CompanyCode     string
+	BankCode        string
+	Amount          int64
 }
 
 type TransferSource struct {
@@ -3000,6 +3030,307 @@ func (s *GoPayCustomerService) FindGoPayRecipient(request ValidateGoPayAccountRe
 	}
 	err = decodeResponse(response, http.MethodGet, requestURL, ServiceCustomerWeb, &result)
 	return result, err
+}
+
+// requestTopupCustomer sends one top-up request with the existing GoPay
+// Customer Web header and session-refresh behavior. Top-up routes that use the
+// customer.gopayapi.com host pass their complete URL to this helper.
+func (s *GoPayCustomerService) requestTopupCustomer(method, requestURL, body, idempotencyKey string) (CustomerResponse, error) {
+	var result CustomerResponse
+	requestAccessToken := s.client.Tokens.GoPayCustomer.AccessToken
+	newRequest := func() (*http.Request, error) {
+		var requestBody io.Reader
+		if body != "" {
+			requestBody = strings.NewReader(body)
+		}
+		request, err := http.NewRequest(method, requestURL, requestBody)
+		if err != nil {
+			return nil, err
+		}
+		headers, err := s.client.customerWebHeaders(method, requestURL, body, false)
+		if err != nil {
+			return nil, err
+		}
+		if idempotencyKey != "" {
+			headers.Set("Idempotency-Key", idempotencyKey)
+		}
+		request.Header = headers
+		return request, nil
+	}
+	request, err := newRequest()
+	if err != nil {
+		return result, err
+	}
+	response, err := s.client.httpClient.Do(request)
+	if err != nil {
+		return result, err
+	}
+	retry, refreshErr := s.client.refreshExpiredSession(response, ServiceCustomerWeb, requestAccessToken)
+	if refreshErr != nil {
+		return result, refreshErr
+	}
+	if retry {
+		request, err = newRequest()
+		if err != nil {
+			return result, err
+		}
+		response, err = s.client.httpClient.Do(request)
+		if err != nil {
+			return result, err
+		}
+	}
+	err = decodeResponse(response, method, requestURL, ServiceCustomerWeb, &result)
+	return result, err
+}
+
+// ListTopupChannels returns the complete provider data for virtual-account
+// top-up channels and destination context.
+func (s *GoPayCustomerService) ListTopupChannels() (CustomerResponse, error) {
+	requestURL := appendURLSearchParams(
+		resolveURL(s.client.customerIdentityBaseURL, "/v2/transfers/landing-page"),
+		queryParameter{name: "type", value: "topup"},
+	)
+	return s.requestTopupCustomer(http.MethodGet, requestURL, "", "")
+}
+
+// FindTopupRecipient resolves the phone number through the existing GoPay
+// Customer recipient lookup and preserves its complete response data.
+func (s *GoPayCustomerService) FindTopupRecipient(phoneNumber string) (CustomerResponse, error) {
+	return s.FindGoPayRecipient(ValidateGoPayAccountRequest{PhoneNumber: phoneNumber})
+}
+
+// GetTopupSettings returns provider-defined transfer limits and settings for
+// the selected virtual-account channel and recipient.
+func (s *GoPayCustomerService) GetTopupSettings(options TopupSettingsOptions) (CustomerResponse, error) {
+	if strings.TrimSpace(options.DestinationID) == "" {
+		return CustomerResponse{}, fmt.Errorf("destinationId is required")
+	}
+	if strings.TrimSpace(options.DestinationType) == "" {
+		return CustomerResponse{}, fmt.Errorf("destinationType is required")
+	}
+	if strings.TrimSpace(options.BankCode) == "" {
+		return CustomerResponse{}, fmt.Errorf("bankCode is required")
+	}
+	if strings.TrimSpace(options.PhoneNumber) == "" {
+		return CustomerResponse{}, fmt.Errorf("phoneNumber is required")
+	}
+	requestURL := appendURLSearchParams(
+		resolveURL(s.client.customerIdentityBaseURL, "/v1/transfers/settings"),
+		queryParameter{name: "flow", value: "UMT"},
+		queryParameter{name: "dest_id", value: options.DestinationID},
+		queryParameter{name: "dest_type", value: options.DestinationType},
+		queryParameter{name: "src_method", value: "VIRTUAL_ACCOUNT"},
+		queryParameter{name: "src_token", value: strings.ToLower(strings.TrimSpace(options.BankCode))},
+		queryParameter{name: "beneficiary_id", value: options.PhoneNumber},
+		queryParameter{name: "beneficiary_id_type", value: "PHONE_NUMBER"},
+		queryParameter{name: "disable_gift_banner", value: "false"},
+	)
+	return s.requestTopupCustomer(http.MethodGet, requestURL, "", "")
+}
+
+// GetTopupFee returns the provider-defined fee response for a virtual-account
+// top-up.
+func (s *GoPayCustomerService) GetTopupFee(options TopupFeeOptions) (CustomerResponse, error) {
+	if strings.TrimSpace(options.DestinationID) == "" {
+		return CustomerResponse{}, fmt.Errorf("destinationId is required")
+	}
+	if strings.TrimSpace(options.DestinationType) == "" {
+		return CustomerResponse{}, fmt.Errorf("destinationType is required")
+	}
+	if strings.TrimSpace(options.BankCode) == "" {
+		return CustomerResponse{}, fmt.Errorf("bankCode is required")
+	}
+	if strings.TrimSpace(options.CompanyCode) == "" {
+		return CustomerResponse{}, fmt.Errorf("companyCode is required")
+	}
+	if options.Amount <= 0 || options.Amount > 9007199254740991 {
+		return CustomerResponse{}, fmt.Errorf("amount must be a positive safe integer")
+	}
+	requestURL := appendURLSearchParams(
+		resolveURL(s.client.customerIdentityBaseURL, "/v1/transfers/fee"),
+		queryParameter{name: "source_method", value: "VIRTUAL_ACCOUNT"},
+		queryParameter{name: "payment_option_token", value: strings.ToLower(strings.TrimSpace(options.BankCode))},
+		queryParameter{name: "destination_id", value: options.DestinationID},
+		queryParameter{name: "destination_id_type", value: options.DestinationType},
+		queryParameter{name: "company_code", value: options.CompanyCode},
+		queryParameter{name: "amount", value: strconv.FormatInt(options.Amount, 10)},
+		queryParameter{name: "currency", value: "IDR"},
+	)
+	return s.requestTopupCustomer(http.MethodGet, requestURL, "", "")
+}
+
+// CreateTopup performs recipient lookup, channel context, transfer settings,
+// fee lookup, and transfer creation. The returned CustomerResponse keeps all
+// provider data in json.RawMessage.
+func (s *GoPayCustomerService) CreateTopup(options TopupOptions) (CustomerResponse, error) {
+	var empty CustomerResponse
+	if options.Amount <= 0 || options.Amount > 9007199254740991 {
+		return empty, fmt.Errorf("amount must be a positive whole IDR value")
+	}
+	bankCode := strings.ToLower(strings.TrimSpace(options.BankCode))
+	if bankCode == "" {
+		return empty, fmt.Errorf("a virtual-account channel is required")
+	}
+
+	recipient, err := s.FindTopupRecipient(options.PhoneNumber)
+	if err != nil {
+		return empty, err
+	}
+	if !recipient.Success {
+		return empty, fmt.Errorf("top-up recipient lookup was not successful")
+	}
+	var recipientData struct {
+		Name        *string `json:"name"`
+		KYCName     *string `json:"kyc_name"`
+		PhoneNumber *string `json:"phone_number"`
+	}
+	if err := json.Unmarshal(recipient.Data, &recipientData); err != nil {
+		return empty, fmt.Errorf("decode top-up recipient data: %w", err)
+	}
+	if recipientData.Name == nil || recipientData.KYCName == nil || recipientData.PhoneNumber == nil {
+		return empty, fmt.Errorf("top-up recipient response omitted required name or phone_number fields")
+	}
+	recipientName := *recipientData.Name
+	if strings.TrimSpace(recipientName) == "" {
+		recipientName = *recipientData.KYCName
+	}
+	beneficiaryID := strings.Map(func(value rune) rune {
+		if value >= '0' && value <= '9' {
+			return value
+		}
+		return -1
+	}, *recipientData.PhoneNumber)
+	if strings.TrimSpace(recipientName) == "" || beneficiaryID == "" {
+		return empty, fmt.Errorf("top-up recipient response omitted name or phone_number")
+	}
+
+	landing, err := s.ListTopupChannels()
+	if err != nil {
+		return empty, err
+	}
+	if !landing.Success {
+		return empty, fmt.Errorf("top-up landing request was not successful")
+	}
+	var landingData struct {
+		DestinationContext struct {
+			DestinationID     string `json:"destination_id"`
+			DestinationIDType string `json:"destination_id_type"`
+			CompanyCode       string `json:"company_code"`
+		} `json:"destination_context"`
+	}
+	if err := json.Unmarshal(landing.Data, &landingData); err != nil {
+		return empty, fmt.Errorf("decode top-up landing data: %w", err)
+	}
+	destinationID := landingData.DestinationContext.DestinationID
+	destinationType := landingData.DestinationContext.DestinationIDType
+	companyCode := landingData.DestinationContext.CompanyCode
+	if strings.TrimSpace(destinationID) == "" || strings.TrimSpace(destinationType) == "" || strings.TrimSpace(companyCode) == "" {
+		return empty, fmt.Errorf("top-up landing response omitted destination_context fields")
+	}
+
+	settings, err := s.GetTopupSettings(TopupSettingsOptions{
+		DestinationID: destinationID, DestinationType: destinationType,
+		BankCode: bankCode, PhoneNumber: beneficiaryID,
+	})
+	if err != nil {
+		return empty, err
+	}
+	if !settings.Success {
+		return empty, fmt.Errorf("top-up settings request was not successful")
+	}
+	var settingsData struct {
+		AmountLimit struct {
+			MinAmount struct {
+				Value float64 `json:"value"`
+			} `json:"min_amount"`
+			MaxAmount struct {
+				Value float64 `json:"value"`
+			} `json:"max_amount"`
+		} `json:"amount_limit"`
+	}
+	if err := json.Unmarshal(settings.Data, &settingsData); err != nil {
+		return empty, fmt.Errorf("decode top-up settings data: %w", err)
+	}
+	minimum, maximum := settingsData.AmountLimit.MinAmount.Value, settingsData.AmountLimit.MaxAmount.Value
+	if minimum <= 0 || maximum <= 0 {
+		return empty, fmt.Errorf("top-up settings amount limits must be positive")
+	}
+	if float64(options.Amount) < minimum || float64(options.Amount) > maximum {
+		return empty, fmt.Errorf("amount must be between IDR %g and IDR %g", minimum, maximum)
+	}
+	fee, err := s.GetTopupFee(TopupFeeOptions{
+		DestinationID: destinationID, DestinationType: destinationType,
+		CompanyCode: companyCode, BankCode: bankCode, Amount: options.Amount,
+	})
+	if err != nil {
+		return empty, err
+	}
+	if !fee.Success {
+		return empty, fmt.Errorf("top-up fee request was not successful")
+	}
+
+	receiverName := recipientName
+	receiverType := "PHONE_NUMBER"
+	deviceInfo, _ := json.Marshal(s.client.uniqueID + "||" + topupWebviewAgent + "||")
+	body, err := marshalJSON(struct {
+		Source            TransferSource             `json:"source"`
+		Destination       TransferDestination        `json:"destination"`
+		Amount            TransferAmount             `json:"amount"`
+		Metadata          CustomerTransferMetadata   `json:"metadata"`
+		AdditionalDetails map[string]json.RawMessage `json:"additional_details"`
+	}{
+		Source: TransferSource{PaymentMethod: "VIRTUAL_ACCOUNT", PaymentOptionToken: bankCode},
+		Destination: TransferDestination{
+			ID: &destinationID, IDType: &destinationType,
+			ReceiverID: &beneficiaryID, ReceiverType: &receiverType,
+		},
+		Amount:            TransferAmount{Value: options.Amount, Currency: "IDR"},
+		Metadata:          CustomerTransferMetadata{ReceiverName: &receiverName},
+		AdditionalDetails: map[string]json.RawMessage{"device_info": deviceInfo},
+	})
+	if err != nil {
+		return empty, err
+	}
+	idempotencyKey := strings.TrimSpace(options.IdempotencyKey)
+	if idempotencyKey == "" {
+		idempotencyKey = randomUUID()
+	}
+	requestURL := resolveURL(s.client.customerIdentityBaseURL, "/v1/transfers")
+	return s.requestTopupCustomer(http.MethodPost, requestURL, string(body), idempotencyKey)
+}
+
+// GetTopupOrderHistory returns provider-defined top-up order history. The
+// default limit is 20 and valid limits are 1 through 100.
+func (s *GoPayCustomerService) GetTopupOrderHistory(limit ...int) (CustomerResponse, error) {
+	n := 20
+	if len(limit) > 1 {
+		return CustomerResponse{}, fmt.Errorf("GetTopupOrderHistory accepts at most one limit")
+	}
+	if len(limit) == 1 {
+		n = limit[0]
+	}
+	if n < 1 || n > 100 {
+		return CustomerResponse{}, fmt.Errorf("limit must be between 1 and 100")
+	}
+	requestURL := appendURLSearchParams(
+		resolveURL(s.client.customerIdentityBaseURL, "/v2/users/order-history"),
+		queryParameter{name: "country_code", value: "ID"},
+		queryParameter{name: "limit", value: strconv.Itoa(n)},
+	)
+	return s.requestTopupCustomer(http.MethodGet, requestURL, "", "")
+}
+
+// GetTopupOrderStatus returns provider-defined details and payment
+// instructions for a top-up payment ID.
+func (s *GoPayCustomerService) GetTopupOrderStatus(paymentID string) (CustomerResponse, error) {
+	if strings.TrimSpace(paymentID) == "" {
+		return CustomerResponse{}, fmt.Errorf("paymentID is required")
+	}
+	requestURL := appendURLSearchParams(
+		resolveURL(s.client.customerIdentityBaseURL, "/v2/users/order-history/"+encodeURIComponent(paymentID)+"/details"),
+		queryParameter{name: "country_code", value: "ID"},
+	)
+	return s.requestTopupCustomer(http.MethodGet, requestURL, "", "")
 }
 
 func (s *GMAService) ValidateGoPaySavingsAccount(request ValidateGPTUAccountRequest) (GMARawResponse, error) {

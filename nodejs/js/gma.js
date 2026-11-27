@@ -72,6 +72,9 @@ const CUSTOMER_WEB_USER_AGENT = "Mozilla/5.0 (Linux; Android 13; 2201117TY Build
 const GOBIZ_WEB_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5_1 like Mac OS X) " +
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 " +
     "Mobile/15E148 Safari/604.1";
+const TOPUP_WEBVIEW_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) " +
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 " +
+    "Mobile/15E148 Safari/604.1";
 /**
  * GopayClient owns separate in-memory credentials and service state for three
  * product service groups.
@@ -1455,6 +1458,200 @@ class GopayClient {
             const endpointResponse = (await httpResponse.json());
             return endpointResponse;
         };
+        const requireTopupRecord = (value, field) => {
+            if (typeof value !== "object" || value === null || Array.isArray(value))
+                throw new TypeError(`${field} must be an object`);
+            return value;
+        };
+        const requireTopupString = (value, field) => {
+            if (typeof value !== "string")
+                throw new TypeError(`${field} must be a string`);
+            return value;
+        };
+        const requestTopup = async (method, url, body = "", idempotencyKey = "") => {
+            const requestAccessToken = this.tokens.gopayCustomer.accessToken;
+            const makeHeaders = () => {
+                const headers = this.customerWebHeaders(method, url, body, false);
+                if (idempotencyKey)
+                    headers["Idempotency-Key"] = idempotencyKey;
+                return headers;
+            };
+            const makeRequest = () => ({
+                method,
+                headers: makeHeaders(),
+                ...(body ? { body } : {}),
+                signal: AbortSignal.timeout(this.timeoutMs),
+            });
+            let httpResponse = await fetch(url, makeRequest());
+            if (await this.refreshExpiredSession(httpResponse, "gopay_customer", requestAccessToken)) {
+                httpResponse = await fetch(url, makeRequest());
+            }
+            if (!httpResponse.ok) {
+                const errorBody = await this.readErrorBody(httpResponse);
+                throw this.createResponseError(httpResponse, errorBody, method, url, "customer-web");
+            }
+            return (await httpResponse.json());
+        };
+        const listTopupChannels = async () => {
+            const url = new URL("/v2/transfers/landing-page", this.customerIdentityBaseUrl + "/");
+            url.searchParams.set("type", "topup");
+            return requestTopup("GET", url);
+        };
+        const findTopupRecipient = async (phoneNumber) => {
+            if (!phoneNumber.trim())
+                throw new TypeError("phoneNumber is required");
+            const digits = phoneNumber.replace(/\D/g, "");
+            if (!/^\d{8,15}$/.test(digits))
+                throw new TypeError("phoneNumber must be an Indonesian mobile number");
+            const normalizedPhone = digits.startsWith("62")
+                ? "+" + digits
+                : digits.startsWith("0")
+                    ? "+62" + digits.slice(1)
+                    : "+62" + digits;
+            const url = new URL("/v1/users/p2p-profile", this.customerWebBaseUrl + "/");
+            url.searchParams.set("phone_number", normalizedPhone);
+            return requestTopup("GET", url);
+        };
+        const getTopupSettings = async (options) => {
+            if (!options.destinationId.trim())
+                throw new TypeError("destinationId is required");
+            if (!options.destinationType.trim())
+                throw new TypeError("destinationType is required");
+            if (!options.bankCode.trim())
+                throw new TypeError("bankCode is required");
+            if (!options.phoneNumber.trim())
+                throw new TypeError("phoneNumber is required");
+            const url = new URL("/v1/transfers/settings", this.customerIdentityBaseUrl + "/");
+            const query = [
+                ["flow", "UMT"],
+                ["dest_id", options.destinationId],
+                ["dest_type", options.destinationType],
+                ["src_method", "VIRTUAL_ACCOUNT"],
+                ["src_token", options.bankCode.trim().toLowerCase()],
+                ["beneficiary_id", options.phoneNumber],
+                ["beneficiary_id_type", "PHONE_NUMBER"],
+                ["disable_gift_banner", "false"],
+            ];
+            for (const [key, value] of query)
+                url.searchParams.set(key, value);
+            return requestTopup("GET", url);
+        };
+        const getTopupFee = async (options) => {
+            if (!options.destinationId.trim())
+                throw new TypeError("destinationId is required");
+            if (!options.destinationType.trim())
+                throw new TypeError("destinationType is required");
+            if (!options.bankCode.trim())
+                throw new TypeError("bankCode is required");
+            if (!options.companyCode.trim())
+                throw new TypeError("companyCode is required");
+            if (!Number.isSafeInteger(options.amount) || options.amount <= 0)
+                throw new TypeError("amount must be a positive safe integer");
+            const url = new URL("/v1/transfers/fee", this.customerIdentityBaseUrl + "/");
+            const query = [
+                ["source_method", "VIRTUAL_ACCOUNT"],
+                ["payment_option_token", options.bankCode.trim().toLowerCase()],
+                ["destination_id", options.destinationId],
+                ["destination_id_type", options.destinationType],
+                ["company_code", options.companyCode],
+                ["amount", String(options.amount)],
+                ["currency", "IDR"],
+            ];
+            for (const [key, value] of query)
+                url.searchParams.set(key, value);
+            return requestTopup("GET", url);
+        };
+        const createTopup = async (options) => {
+            if (!Number.isSafeInteger(options.amount) || options.amount <= 0)
+                throw new TypeError("amount must be a positive whole IDR value");
+            const bankCode = options.bankCode.trim().toLowerCase();
+            if (!bankCode)
+                throw new TypeError("a virtual-account channel is required");
+            const recipient = await findTopupRecipient(options.phoneNumber);
+            if (!recipient.success)
+                throw new Error("top-up recipient lookup was not successful");
+            const recipientData = requireTopupRecord(recipient.data, "recipient.data");
+            const name = requireTopupString(recipientData.name, "recipient.data.name");
+            const kycName = requireTopupString(recipientData.kyc_name, "recipient.data.kyc_name");
+            const recipientName = name.trim() ? name : kycName;
+            const beneficiaryId = requireTopupString(recipientData.phone_number, "recipient.data.phone_number").replace(/\D/g, "");
+            if (!recipientName.trim() || !beneficiaryId)
+                throw new Error("top-up recipient response omitted name or phone_number");
+            const landing = await listTopupChannels();
+            if (!landing.success)
+                throw new Error("top-up landing request was not successful");
+            const landingData = requireTopupRecord(landing.data, "landing.data");
+            const destinationContext = requireTopupRecord(landingData.destination_context, "landing.data.destination_context");
+            const destinationId = requireTopupString(destinationContext.destination_id, "landing.data.destination_context.destination_id");
+            const destinationType = requireTopupString(destinationContext.destination_id_type, "landing.data.destination_context.destination_id_type");
+            const companyCode = requireTopupString(destinationContext.company_code, "landing.data.destination_context.company_code");
+            if (!destinationId.trim() || !destinationType.trim() || !companyCode.trim())
+                throw new Error("top-up landing response omitted destination_context fields");
+            const settings = await getTopupSettings({
+                destinationId,
+                destinationType,
+                bankCode,
+                phoneNumber: beneficiaryId,
+            });
+            if (!settings.success)
+                throw new Error("top-up settings request was not successful");
+            const settingsData = requireTopupRecord(settings.data, "settings.data");
+            const amountLimit = requireTopupRecord(settingsData.amount_limit, "settings.data.amount_limit");
+            const minimumAmount = requireTopupRecord(amountLimit.min_amount, "settings.data.amount_limit.min_amount");
+            const maximumAmount = requireTopupRecord(amountLimit.max_amount, "settings.data.amount_limit.max_amount");
+            const minimum = minimumAmount.value;
+            const maximum = maximumAmount.value;
+            if (typeof minimum !== "number" || !Number.isFinite(minimum) || typeof maximum !== "number" || !Number.isFinite(maximum))
+                throw new TypeError("top-up settings amount limits must be JSON numbers");
+            if (!(minimum > 0) || !(maximum > 0))
+                throw new Error("top-up settings amount limits must be positive");
+            if (options.amount < minimum || options.amount > maximum)
+                throw new RangeError(`amount must be between IDR ${minimum} and IDR ${maximum}`);
+            const fee = await getTopupFee({
+                destinationId,
+                destinationType,
+                companyCode,
+                bankCode,
+                amount: options.amount,
+            });
+            if (!fee.success)
+                throw new Error("top-up fee request was not successful");
+            const body = JSON.stringify({
+                source: {
+                    payment_method: "VIRTUAL_ACCOUNT",
+                    payment_option_token: bankCode,
+                },
+                destination: {
+                    id: destinationId,
+                    id_type: destinationType,
+                    receiver_id: beneficiaryId,
+                    receiver_type: "PHONE_NUMBER",
+                },
+                amount: { value: options.amount, currency: "IDR" },
+                metadata: { receiver_name: recipientName },
+                additional_details: {
+                    device_info: `${this.uniqueId}||${TOPUP_WEBVIEW_AGENT}||`,
+                },
+            });
+            const idempotencyKey = options.idempotencyKey?.trim() || crypto.randomUUID();
+            const url = new URL("/v1/transfers", this.customerIdentityBaseUrl + "/");
+            return requestTopup("POST", url, body, idempotencyKey);
+        };
+        const getTopupOrderHistory = async (limit = 20) => {
+            if (!Number.isInteger(limit) || limit < 1 || limit > 100)
+                throw new RangeError("limit must be between 1 and 100");
+            const url = new URL("/v2/users/order-history", this.customerIdentityBaseUrl + "/");
+            url.searchParams.set("country_code", "ID");
+            url.searchParams.set("limit", String(limit));
+            return requestTopup("GET", url);
+        };
+        const getTopupOrderStatus = async (paymentId) => {
+            if (!paymentId.trim())
+                throw new TypeError("paymentId is required");
+            const url = new URL(`/v2/users/order-history/${encodeURIComponent(paymentId)}/details`, this.customerIdentityBaseUrl + "/");
+            url.searchParams.set("country_code", "ID");
+            return requestTopup("GET", url);
+        };
         const useCredentials = (tokens) => {
             const previousAccessToken = this.tokens.gopayCustomer.accessToken;
             const previousRefreshToken = this.tokens.gopayCustomer.refreshToken;
@@ -1498,6 +1695,13 @@ class GopayClient {
             listTransferBanks,
             verifyBankRecipient,
             findGoPayRecipient,
+            listTopupChannels,
+            findTopupRecipient,
+            getTopupSettings,
+            getTopupFee,
+            createTopup,
+            getTopupOrderHistory,
+            getTopupOrderStatus,
             useCredentials,
         };
     }

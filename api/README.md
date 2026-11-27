@@ -11,6 +11,7 @@
 | [📦 Response envelopes](responses.md)              | Success and error body shapes for every surface                                                           |
 | [🏪 GoPay Merchant App endpoints](api-merchant.md) | Profile, outlets, bank accounts, QRIS charge, settlement, status, cancel, refund                          |
 | [💸 GoPay App Web endpoints](api-app-web.md)       | Wallet, earnings, transfers, banks, validation, PIN token                                                 |
+| [🏦 GoPay Customer VA top-up](va-topup.md)         | VA channels, recipient lookup, limits, fee, order creation, and order details                            |
 | [📒 GoBiz Web endpoints](api-gobiz.md)             | GoID login/token and journal search                                                                       |
 
 ---
@@ -39,6 +40,7 @@ Routes that are not listed in the [endpoint index](api.md) are outside this cont
 | ------------------ | ------------------------------------ | ----------------------------------------------------------------------- |
 | GoPay Merchant App | `https://gopaymerchant.midtrans.com` | Signed device headers and a bearer access token on authenticated routes |
 | GoPay App Web      | `https://customer-web.gopayapi.com`  | GoPay App Web bearer access token and optional `X-Identity-Token`       |
+| GoPay Customer VA top-up | `https://customer.gopayapi.com` | Existing GoPay Customer Web header profile and credentials              |
 | GoBiz Web          | `https://api.gobiz.co.id`            | Separate GoID bearer token for journals                                 |
 
 Supporting services (not application surfaces):

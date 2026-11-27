@@ -3525,6 +3525,16 @@ async function savedRecipientTransferMenu() {
 async function transferMenu() {
     await menu("Transfer", "Mulai transfer ke tujuan baru atau tersimpan ✿", [
         {
+            title: "Top-up GoPay via Virtual Account",
+            description: "Lihat channel VA lalu buat pesanan top-up untuk nomor GoPay.",
+            run: topupViaVirtualAccount,
+        },
+        {
+            title: "Riwayat order GoPay",
+            description: "Pilih order untuk melihat status dan instruksi pembayarannya.",
+            run: topupOrderHistory,
+        },
+        {
             title: "Transfer ke e-wallet",
             description: "Pilih provider e-wallet, lalu pilih tujuannya.",
             run: transferToEwallet,
@@ -3540,6 +3550,275 @@ async function transferMenu() {
             run: savedRecipientTransferMenu,
         },
     ]);
+}
+async function topupOrderHistory() {
+    await ensureCustomerWallet();
+    const historyResponse = await httpEvent({
+        title: "Riwayat order GoPay",
+        method: "GET",
+        baseUrl: bases.customerIdentity,
+        path: "/v2/users/order-history?country_code=ID&limit=20",
+        details: "Memuat hingga 20 order terbaru.",
+        call: () => customer.getTopupOrderHistory(),
+        present: (response) => response.success
+            ? "Riwayat order tersedia."
+            : "Riwayat order tidak tersedia.",
+    });
+    review("Riwayat order GoPay", "Respons provider lengkap", providerResponseRows(historyResponse), "info");
+    if (!historyResponse.success)
+        throw new Error("Riwayat order GoPay tidak tersedia.");
+    const choices = parseVATopupHistory(historyResponse);
+    if (!choices.length) {
+        note("Tidak ada order di dalam respons provider.", "plain");
+        return;
+    }
+    const selected = await chooseFrom("Pilih order GoPay:", choices, (item) => item.label);
+    review("Order dari riwayat GoPay", "Field respons provider ditampilkan apa adanya", selected.rows, "info");
+    const selectedPaymentId = selected.paymentId;
+    if (typeof selectedPaymentId !== "string" || !selectedPaymentId.trim()) {
+        review("Riwayat order GoPay", "Provider tidak mengirim payment_id untuk membuka detail", selected.rows, "info");
+        return;
+    }
+    const order = await httpEvent({
+        title: "Detail order GoPay",
+        method: "GET",
+        baseUrl: bases.customerIdentity,
+        path: `/v2/users/order-history/${encodeURIComponent(selectedPaymentId)}/details?country_code=ID`,
+        details: `Memeriksa status order ${selectedPaymentId}.`,
+        call: () => customer.getTopupOrderStatus(selectedPaymentId),
+        present: (response) => response.success
+            ? "Detail order diterima; status dan instruksi ditampilkan di ringkasan."
+            : "Detail order tidak tersedia.",
+    });
+    presentVATopupOrder(order, selectedPaymentId);
+}
+function topupRecord(value) {
+    if (typeof value !== "object" || value === null || Array.isArray(value))
+        throw new Error("Provider mengirim nilai yang bukan object sesuai kontrak.");
+    return value;
+}
+function topupText(value, field) {
+    if (typeof value !== "string")
+        throw new Error(`Provider mengirim ${field} yang bukan string.`);
+    return value;
+}
+function providerResponseRows(value, path = "response", rows = []) {
+    if (value !== null && typeof value === "object") {
+        if (Array.isArray(value)) {
+            if (value.length === 0)
+                rows.push([path, "[]"]);
+            else
+                value.forEach((entry, index) => providerResponseRows(entry, `${path}[${index}]`, rows));
+        }
+        else {
+            const entries = Object.entries(value);
+            if (entries.length === 0)
+                rows.push([path, "{}"]);
+            else
+                for (const [key, entry] of entries)
+                    providerResponseRows(entry, `${path}.${key}`, rows);
+        }
+        return rows;
+    }
+    rows.push([path, value === null ? "null" : String(value)]);
+    return rows;
+}
+function parseVATopupChannels(response) {
+    const channels = [];
+    const visit = (divs) => {
+        if (divs === undefined)
+            return;
+        if (!Array.isArray(divs))
+            throw new Error("Provider mengirim landing.divs yang bukan array.");
+        for (const value of divs) {
+            const div = topupRecord(value);
+            const content = topupRecord(div.content);
+            if (div.view_id === "virtual-accounts") {
+                if (!Array.isArray(content.tiles))
+                    throw new Error("Provider mengirim virtual-accounts tanpa tiles.");
+                for (const value of content.tiles) {
+                    const tile = topupRecord(value);
+                    if (typeof tile.is_available !== "boolean")
+                        throw new Error("Provider mengirim tile tanpa is_available boolean.");
+                    if (!tile.is_available)
+                        continue;
+                    const action = topupRecord(tile.cta);
+                    if (topupText(action.type, "cta.type") !== "DEEPLINK")
+                        throw new Error("Provider mengirim aksi VA yang bukan DEEPLINK.");
+                    const target = new URL(topupText(action.value, "cta.value"));
+                    const query = target.searchParams;
+                    const code = query.get("selected_id");
+                    const methodCode = query.get("selected_method_code");
+                    const label = topupText(topupRecord(tile.title).text, "title.text");
+                    if (target.protocol !== "gopay:" || target.hostname !== "unified-transfers" || target.pathname !== "/enteramount" || methodCode !== "VIRTUAL_ACCOUNT" || code === null || !code.trim() || !label.trim())
+                        throw new Error("Provider mengirim deeplink VA yang tidak sesuai kontrak.");
+                    const help = tile.subtitle === undefined ? "" : topupText(topupRecord(tile.subtitle).text, "subtitle.text");
+                    channels.push({ label, code, help });
+                }
+            }
+            visit(content.divs);
+        }
+    };
+    const landing = topupRecord(response.data);
+    if (!Array.isArray(landing.divs))
+        throw new Error("Provider mengirim landing tanpa divs.");
+    visit(landing.divs);
+    return channels;
+}
+function parseVATopupHistory(response) {
+    const data = topupRecord(response.data);
+    if (!Array.isArray(data.in_progress) || !Array.isArray(data.completed))
+        throw new Error("Provider mengirim bentuk riwayat order yang tidak sesuai.");
+    const items = [...data.in_progress];
+    for (const groupValue of data.completed) {
+        const group = topupRecord(groupValue);
+        if (!Array.isArray(group.items))
+            throw new Error("Provider mengirim grup riwayat tanpa items.");
+        items.push(...group.items);
+    }
+    return items.flatMap((value) => {
+        const item = topupRecord(value);
+        const paymentId = item.payment_id;
+        if (paymentId !== undefined && typeof paymentId !== "string")
+            throw new Error("Provider mengirim payment_id riwayat yang bukan string.");
+        const rows = providerResponseRows(item, "order");
+        const label = rows.map(([key, value]) => `${key}: ${value}`).join(" · ");
+        return [{ paymentId, label, rows }];
+    });
+}
+function parseVATopupOrder(response) {
+    return { rows: providerResponseRows(response) };
+}
+function presentVATopupOrder(response, expectedPaymentId) {
+    const view = parseVATopupOrder(response);
+    review("Detail order GoPay", "Semua field respons provider ditampilkan apa adanya", view.rows, "info");
+    if (!response.success)
+        throw new Error("Provider tidak mengembalikan detail order yang berhasil.");
+    const data = topupRecord(response.data);
+    const status = data.status;
+    const paymentId = data.payment_id;
+    if (typeof status !== "string")
+        throw new Error("Respons provider tidak memuat status string.");
+    if (paymentId !== undefined && typeof paymentId !== "string")
+        throw new Error("Provider mengirim payment_id detail yang bukan string.");
+    if (paymentId !== undefined && paymentId !== expectedPaymentId)
+        throw new Error("Detail provider tidak cocok dengan payment_id yang diminta.");
+    return { status, paymentId };
+}
+function askTopupPhone() {
+    return askInput({
+        label: "Nomor GoPay penerima top-up",
+        hint: "Masukkan nomor lokal atau awalan +62",
+        validate: (value) => {
+            const digits = value.replace(/\D/g, "");
+            return digits.length >= 8 && digits.length <= 15
+                ? undefined
+                : "Nomor harus berisi 8 sampai 15 digit.";
+        },
+        preview: (value) => value.trim() ? `Nomor tujuan · ${value.trim()}` : undefined,
+    });
+}
+async function topupViaVirtualAccount() {
+    await ensureCustomerWallet();
+    const phoneNumber = await askTopupPhone();
+    const recipientResponse = await httpEvent({
+        title: "Cari penerima top-up",
+        method: "GET",
+        baseUrl: bases.customerWeb,
+        path: "/v1/users/p2p-profile",
+        details: `Memastikan nomor ${phoneNumber} terdaftar sebagai akun GoPay.`,
+        call: () => customer.findTopupRecipient(phoneNumber),
+        present: (response) => providerResponseRows(response).map(([key, value]) => `${key}: ${value}`).join("\n"),
+    });
+    review("Respons penerima top-up", "Field respons provider ditampilkan apa adanya", providerResponseRows(recipientResponse), "info");
+    if (!recipientResponse.success)
+        throw new Error("Nomor tersebut tidak dapat digunakan sebagai penerima top-up.");
+    const recipientData = topupRecord(recipientResponse.data);
+    const name = topupText(recipientData.name, "recipient.data.name");
+    const kycName = topupText(recipientData.kyc_name, "recipient.data.kyc_name");
+    const recipientName = name.trim() ? name : kycName;
+    const recipientPhone = topupText(recipientData.phone_number, "recipient.data.phone_number");
+    if (!recipientName.trim() || !recipientPhone.trim())
+        throw new Error("Respons penerima tidak memuat nama atau nomor GoPay.");
+    review("Penerima top-up", "Pastikan nomor dan nama tujuan sudah benar.", [
+        ["Nama penerima", recipientName],
+        ["Nomor GoPay", recipientPhone],
+    ], "info");
+    if (!(await askYesNo(`Lanjutkan top-up ke ${recipientName} (${recipientPhone})?`)))
+        return;
+
+    let channels = [];
+    let landingResponse;
+    await httpEvent({
+        title: "Daftar channel VA top-up",
+        method: "GET",
+        baseUrl: bases.customerIdentity,
+        path: "/v2/transfers/landing-page?type=topup",
+        details: "Memuat channel virtual account yang tersedia.",
+        call: () => customer.listTopupChannels(),
+        present: (response) => {
+            landingResponse = response;
+            return providerResponseRows(response).map(([key, value]) => `${key}: ${value}`).join("\n");
+        },
+    });
+    review("Landing top-up GoPay", "Field respons provider ditampilkan apa adanya", providerResponseRows(landingResponse), "info");
+    if (!landingResponse?.success)
+        throw new Error("Landing VA top-up tidak tersedia.");
+    channels = parseVATopupChannels(landingResponse);
+    if (!channels.length)
+        throw new Error("Respons landing tidak berisi channel VA yang bisa dipilih.");
+    const channel = await chooseFrom("Pilih channel VA:", channels, (item) => [item.label, item.help].filter(Boolean).join(" · "));
+    const amount = await askNumber("Nominal top-up IDR");
+    review("Periksa top-up VA", "Pesanan VA dibuat setelah konfirmasi", [
+        ["Nomor GoPay", recipientPhone],
+        ["Nama penerima", recipientName],
+        ["Channel VA", channel.label],
+        ["Nominal", formatIdr(amount)],
+    ]);
+    if (!(await confirmWord("BUAT VA")))
+        return;
+    const created = await httpEvent({
+        title: "Membuat VA top-up",
+        method: "POST",
+        baseUrl: bases.customerIdentity,
+        path: "/v1/transfers",
+        details: `${formatIdr(amount)} melalui ${channel.label} untuk ${recipientPhone}. SDK memeriksa batas nominal dan biaya sebelum membuat order.`,
+        call: () => customer.createTopup({ phoneNumber, amount, bankCode: channel.code }),
+        present: (response) => {
+            return providerResponseRows(response).map(([key, value]) => `${key}: ${value}`).join("\n");
+        },
+    });
+    review("Respons pembuatan VA", "Field respons provider ditampilkan apa adanya", providerResponseRows(created), "info");
+    if (!created.success)
+        throw new Error("Provider menolak pembuatan VA top-up.");
+    const createdData = topupRecord(created.data);
+    const paymentId = createdData.payment_id;
+    if (typeof paymentId !== "string" || !paymentId.trim()) {
+        throw new Error("Respons pembuatan VA tidak berisi payment_id.");
+    }
+    let order;
+    for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+            order = await httpEvent({
+                title: "Instruksi pembayaran VA",
+                method: "GET",
+                baseUrl: bases.customerIdentity,
+                path: `/v2/users/order-history/${encodeURIComponent(paymentId)}/details?country_code=ID`,
+                details: `Memuat detail untuk payment_id ${paymentId} (percobaan ${attempt + 1}/3).`,
+                call: () => customer.getTopupOrderStatus(paymentId),
+                present: (response) => response.success
+                    ? "Detail order diterima; status dan instruksi ditampilkan di ringkasan."
+                    : "Detail order belum tersedia.",
+            });
+            break;
+        }
+        catch (error) {
+            if (attempt === 2 || error?.status !== 404)
+                throw error;
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+        }
+    }
+    presentVATopupOrder(order, paymentId);
 }
 async function showBankList() {
     await ensureCustomerWallet();
@@ -3928,7 +4207,7 @@ async function main() {
         },
         {
             title: "❥ Transfer",
-            description: "Kirim saldo GoPay Wallet ke GoPay/e-wallet atau rekening bank.",
+            description: "Top-up VA atau transfer saldo GoPay Wallet ke tujuan.",
             pauseAfter: false,
             run: transferMenu,
         },

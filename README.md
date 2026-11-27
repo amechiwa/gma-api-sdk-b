@@ -27,7 +27,7 @@ flowchart TD
 ## Features
 
 - GoPay Merchant App account access, business locations, QRIS payments, payment status, refunds, cancellations, and payouts.
-- GoPay Customer Web wallet information, recipient lookup, and transfers to supported e-wallet and bank destinations.
+- GoPay Customer Web wallet information, recipient lookup, e-wallet and bank transfers, and virtual-account GoPay top-ups.
 - GoBiz Web account access and business activity.
 - Separate credentials and session state for each product surface.
 - Business-facing operation names and explicit request contracts.
@@ -60,6 +60,7 @@ Each guide covers setup, every public operation, input and result types, session
 ## Documentation
 
 - [HTTP API contract](api/README.md) describes the wire-level request and response contracts.
+- [GoPay Customer VA top-up flow](api/va-topup.md) documents the channel, recipient, settings, fee, order, and payment-instruction routes.
 - The language guides describe how to use the SDK from an application.
 - [LICENSE](LICENSE) defines permitted use and attribution requirements.
 

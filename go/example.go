@@ -5329,6 +5329,8 @@ func (app *demoApp) transferMenu() error {
 	defer app.ui.popCrumb("Transfer")
 	for {
 		items := []simpleMenuItem{
+			{Title: "Top-up GoPay via Virtual Account", Help: "Lihat channel VA, lalu buat pesanan top-up untuk nomor GoPay."},
+			{Title: "Riwayat order GoPay", Help: "Pilih order untuk melihat status dan instruksi pembayarannya."},
 			{Title: "Transfer ke e-wallet", Help: "Pilih provider e-wallet, lalu pilih tujuannya."},
 			{Title: "Transfer ke rekening bank baru", Help: "Pilih bank, masukkan rekening, lalu verifikasi tujuan."},
 			{Title: "Gunakan penerima tersimpan", Help: "Pilih dari daftar tujuan yang sudah pernah digunakan."},
@@ -5338,6 +5340,8 @@ func (app *demoApp) transferMenu() error {
 			return err
 		}
 		actions := []func() error{
+			app.topupVirtualAccount,
+			app.topupOrderHistory,
 			app.transferToNewEWallet,
 			app.transferToNewBank,
 			app.savedRecipientTransferMenu,
@@ -5346,6 +5350,431 @@ func (app *demoApp) transferMenu() error {
 			return err
 		}
 	}
+}
+
+func providerResponseRows(value any, path string, rows *[][2]string) {
+	switch item := value.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(item))
+		for key := range item {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		if len(keys) == 0 {
+			*rows = append(*rows, [2]string{path, "{}"})
+			return
+		}
+		for _, key := range keys {
+			providerResponseRows(item[key], path+"."+key, rows)
+		}
+	case []any:
+		if len(item) == 0 {
+			*rows = append(*rows, [2]string{path, "[]"})
+			return
+		}
+		for index, value := range item {
+			providerResponseRows(value, fmt.Sprintf("%s[%d]", path, index), rows)
+		}
+	case nil:
+		*rows = append(*rows, [2]string{path, "null"})
+	default:
+		*rows = append(*rows, [2]string{path, fmt.Sprint(item)})
+	}
+}
+
+func customerResponseRows(response sdk.CustomerResponse) ([][2]string, error) {
+	encoded, err := json.Marshal(response)
+	if err != nil {
+		return nil, err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(encoded))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, err
+	}
+	rows := make([][2]string, 0)
+	providerResponseRows(value, "response", &rows)
+	return rows, nil
+}
+
+func (app *demoApp) topupOrderHistory() error {
+	if err := app.ensureWallet(); err != nil {
+		return err
+	}
+	app.ui.setHTTPEvent("Riwayat order GoPay", "Memuat hingga 20 order terbaru.")
+	response, err := app.customer.GetTopupOrderHistory()
+	if err != nil {
+		return err
+	}
+	allRows, err := customerResponseRows(response)
+	if err != nil {
+		return err
+	}
+	app.ui.presentReview("Riwayat order GoPay", "Field respons provider ditampilkan apa adanya", allRows, "info")
+	if !response.Success {
+		return errors.New("riwayat order GoPay tidak tersedia")
+	}
+	var history struct {
+		InProgress []json.RawMessage `json:"in_progress"`
+		Completed  []struct {
+			Items []json.RawMessage `json:"items"`
+		} `json:"completed"`
+	}
+	if err := json.Unmarshal(response.Data, &history); err != nil {
+		return err
+	}
+	if history.InProgress == nil || history.Completed == nil {
+		return errors.New("provider response omitted in_progress or completed")
+	}
+	items := append([]json.RawMessage(nil), history.InProgress...)
+	for _, group := range history.Completed {
+		if group.Items == nil {
+			return errors.New("provider response omitted completed.items")
+		}
+		items = append(items, group.Items...)
+	}
+	type historyChoice struct {
+		PaymentID *string
+		Label     string
+		Rows      [][2]string
+	}
+	choices := make([]historyChoice, 0, len(items))
+	labels := make([]string, 0, len(items))
+	for _, raw := range items {
+		var item struct {
+			PaymentID json.RawMessage `json:"payment_id"`
+		}
+		if err := json.Unmarshal(raw, &item); err != nil {
+			return err
+		}
+		var paymentID *string
+		if len(item.PaymentID) > 0 {
+			if bytes.Equal(bytes.TrimSpace(item.PaymentID), []byte("null")) {
+				return errors.New("provider returned null payment_id in order history")
+			}
+			var value string
+			if err := json.Unmarshal(item.PaymentID, &value); err != nil {
+				return fmt.Errorf("decode order-history payment_id: %w", err)
+			}
+			paymentID = &value
+		}
+		var rawItem any
+		itemDecoder := json.NewDecoder(bytes.NewReader(raw))
+		itemDecoder.UseNumber()
+		if err := itemDecoder.Decode(&rawItem); err != nil {
+			return err
+		}
+		itemRows := make([][2]string, 0)
+		providerResponseRows(rawItem, "order", &itemRows)
+		labelParts := make([]string, 0, len(itemRows))
+		for _, row := range itemRows {
+			labelParts = append(labelParts, row[0]+": "+row[1])
+		}
+		label := strings.Join(labelParts, " · ")
+		choices = append(choices, historyChoice{PaymentID: paymentID, Label: label, Rows: itemRows})
+		labels = append(labels, label)
+	}
+	if len(choices) == 0 {
+		return nil
+	}
+	choice, err := app.choose("Pilih order GoPay:", labels)
+	if err != nil {
+		return err
+	}
+	if choice < 0 || choice >= len(choices) {
+		return nil
+	}
+	selected := choices[choice]
+	app.ui.presentReview("Order dari riwayat GoPay", "Field respons provider ditampilkan apa adanya", selected.Rows, "info")
+	if selected.PaymentID == nil || strings.TrimSpace(*selected.PaymentID) == "" {
+		app.ui.presentReview("Riwayat order GoPay", "Provider tidak mengirim payment_id untuk membuka detail", selected.Rows, "info")
+		return nil
+	}
+	selectedPaymentID := *selected.PaymentID
+	var order sdk.CustomerResponse
+	for attempt := 0; attempt < 3; attempt++ {
+		app.ui.setHTTPEvent("Detail order GoPay", fmt.Sprintf("Memeriksa status order %s (percobaan %d/3).", selectedPaymentID, attempt+1))
+		order, err = app.customer.GetTopupOrderStatus(selectedPaymentID)
+		if err == nil {
+			break
+		}
+		var apiError *sdk.GMAAPIError
+		if !errors.As(err, &apiError) || apiError.Status != http.StatusNotFound || attempt == 2 {
+			return err
+		}
+		time.Sleep(2 * time.Second)
+	}
+	return app.presentVATopupOrder(order, selectedPaymentID)
+}
+
+type vaTopupChannel struct {
+	Label string
+	Code  string
+	Help  string
+}
+
+type vaTopupLandingDiv struct {
+	ViewID  string                `json:"view_id"`
+	Content vaTopupLandingContent `json:"content"`
+}
+
+type vaTopupLandingContent struct {
+	Divs  []vaTopupLandingDiv  `json:"divs"`
+	Tiles []vaTopupLandingTile `json:"tiles"`
+}
+
+type vaTopupLandingTile struct {
+	IsAvailable *bool `json:"is_available"`
+	CTA         *struct {
+		Type  string `json:"type"`
+		Value string `json:"value"`
+	} `json:"cta"`
+	Title struct {
+		Text string `json:"text"`
+	} `json:"title"`
+	Subtitle struct {
+		Text string `json:"text"`
+	} `json:"subtitle"`
+}
+
+func (app *demoApp) presentVATopupOrder(response sdk.CustomerResponse, expectedPaymentID string) error {
+	rows, err := customerResponseRows(response)
+	if err != nil {
+		return err
+	}
+	app.ui.presentReview("Detail order GoPay", "Semua field respons provider ditampilkan apa adanya", rows, "info")
+	if !response.Success {
+		return errors.New("provider tidak mengembalikan detail order yang berhasil")
+	}
+	var order struct {
+		Status    *string         `json:"status"`
+		PaymentID json.RawMessage `json:"payment_id"`
+	}
+	if err := json.Unmarshal(response.Data, &order); err != nil {
+		return fmt.Errorf("decode VA order status: %w", err)
+	}
+	if order.Status == nil {
+		return errors.New("provider response omitted status")
+	}
+	if len(order.PaymentID) > 0 {
+		var paymentID string
+		if err := json.Unmarshal(order.PaymentID, &paymentID); err != nil {
+			return fmt.Errorf("decode VA order payment_id: %w", err)
+		}
+		if paymentID != expectedPaymentID {
+			return errors.New("detail response payment_id does not match the requested order")
+		}
+	}
+	return nil
+}
+
+func parseVATopupChannels(data json.RawMessage) ([]vaTopupChannel, error) {
+	var landing struct {
+		Divs []vaTopupLandingDiv `json:"divs"`
+	}
+	if err := json.Unmarshal(data, &landing); err != nil {
+		return nil, fmt.Errorf("decode VA channel list: %w", err)
+	}
+	if landing.Divs == nil {
+		return nil, errors.New("provider response omitted landing divs")
+	}
+	channels := make([]vaTopupChannel, 0)
+	var visit func([]vaTopupLandingDiv) error
+	visit = func(divs []vaTopupLandingDiv) error {
+		for _, div := range divs {
+			if div.ViewID == "virtual-accounts" {
+				if div.Content.Tiles == nil {
+					return errors.New("provider response omitted virtual-accounts tiles")
+				}
+				for _, tile := range div.Content.Tiles {
+					if tile.IsAvailable == nil {
+						return errors.New("provider response omitted tile is_available")
+					}
+					if !*tile.IsAvailable {
+						continue
+					}
+					if tile.CTA == nil {
+						return errors.New("provider response omitted available VA tile cta")
+					}
+					if tile.CTA.Type != "DEEPLINK" {
+						return fmt.Errorf("unexpected VA tile cta type %q", tile.CTA.Type)
+					}
+					target, err := url.Parse(tile.CTA.Value)
+					if err != nil {
+						return fmt.Errorf("parse VA tile cta: %w", err)
+					}
+					query := target.Query()
+					code := query.Get("selected_id")
+					label := tile.Title.Text
+					if target.Scheme != "gopay" || target.Host != "unified-transfers" || target.Path != "/enteramount" || query.Get("selected_method_code") != "VIRTUAL_ACCOUNT" || strings.TrimSpace(code) == "" || strings.TrimSpace(label) == "" {
+						return errors.New("provider response contains an unexpected VA tile deeplink")
+					}
+					channels = append(channels, vaTopupChannel{
+						Label: label,
+						Code:  code,
+						Help:  tile.Subtitle.Text,
+					})
+				}
+			}
+			if err := visit(div.Content.Divs); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := visit(landing.Divs); err != nil {
+		return nil, err
+	}
+	return channels, nil
+}
+
+func (app *demoApp) fetchVATopupChannels() ([]vaTopupChannel, error) {
+	app.ui.setHTTPEvent("Daftar channel VA top-up", "Memuat channel virtual account yang tersedia.")
+	response, err := app.customer.ListTopupChannels()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := customerResponseRows(response)
+	if err != nil {
+		return nil, err
+	}
+	app.ui.presentReview("Landing top-up GoPay", "Field respons provider ditampilkan apa adanya", rows, "info")
+	if !response.Success {
+		return nil, errors.New("channel VA top-up tidak tersedia")
+	}
+	channels, err := parseVATopupChannels(response.Data)
+	if err != nil {
+		return nil, err
+	}
+	if len(channels) == 0 {
+		return nil, errors.New("respons landing tidak berisi channel VA yang bisa dipilih")
+	}
+	return channels, nil
+}
+
+func (app *demoApp) topupVirtualAccount() error {
+	if err := app.ensureWallet(); err != nil {
+		return err
+	}
+	phoneNumber, err := app.ask("Nomor GoPay penerima top-up")
+	if err != nil {
+		return err
+	}
+	app.ui.setHTTPEvent("Memeriksa penerima top-up", "Memastikan nomor tujuan terdaftar sebagai akun GoPay.")
+	recipient, err := app.customer.FindTopupRecipient(phoneNumber)
+	if err != nil {
+		return err
+	}
+	recipientRows, err := customerResponseRows(recipient)
+	if err != nil {
+		return err
+	}
+	app.ui.presentReview("Respons penerima top-up", "Field respons provider ditampilkan apa adanya", recipientRows, "info")
+	if !recipient.Success {
+		return errors.New("nomor tersebut tidak dapat digunakan sebagai penerima top-up")
+	}
+	var recipientData struct {
+		Name        *string `json:"name"`
+		KYCName     *string `json:"kyc_name"`
+		PhoneNumber *string `json:"phone_number"`
+	}
+	if err := json.Unmarshal(recipient.Data, &recipientData); err != nil {
+		return err
+	}
+	if recipientData.Name == nil || recipientData.KYCName == nil || recipientData.PhoneNumber == nil {
+		return errors.New("recipient response omitted required name or phone_number fields")
+	}
+	recipientName := *recipientData.Name
+	if strings.TrimSpace(recipientName) == "" {
+		recipientName = *recipientData.KYCName
+	}
+	recipientPhone := *recipientData.PhoneNumber
+	if strings.TrimSpace(recipientName) == "" || strings.TrimSpace(recipientPhone) == "" {
+		return errors.New("respons penerima tidak berisi nama atau nomor GoPay")
+	}
+	confirmed, err := app.askYesNo(fmt.Sprintf("Lanjutkan top-up ke %s (%s)?", recipientName, recipientPhone))
+	if err != nil {
+		return err
+	}
+	if !confirmed {
+		return nil
+	}
+
+	channels, err := app.fetchVATopupChannels()
+	if err != nil {
+		return err
+	}
+	channelLabels := make([]string, len(channels))
+	for i, channel := range channels {
+		channelLabels[i] = channel.Label
+		if channel.Help != "" {
+			channelLabels[i] += " · " + channel.Help
+		}
+	}
+	channelIndex, err := app.choose("Pilih channel VA:", channelLabels)
+	if err != nil {
+		return err
+	}
+	if channelIndex < 0 || channelIndex >= len(channels) {
+		return nil
+	}
+	channel := channels[channelIndex]
+	amount, err := app.askAmount("Nominal top-up")
+	if err != nil {
+		return err
+	}
+	app.ui.presentReview("Konfirmasi top-up VA", "Pesanan dibuat setelah konfirmasi", [][2]string{
+		{"Nomor GoPay", recipientPhone},
+		{"Penerima", recipientName},
+		{"Channel VA", channel.Label},
+		{"Nominal", formatIDRDemo(amount)},
+	}, "warn")
+	confirmed, err = app.askYesNo(fmt.Sprintf("Buat top-up %s melalui %s?", formatIDRDemo(amount), channel.Label))
+	if err != nil || !confirmed {
+		return err
+	}
+	app.ui.setHTTPEvent("Membuat VA top-up", fmt.Sprintf("%s melalui %s untuk %s. Mengecek batas nominal dan biaya sebelum membuat order.", formatIDRDemo(amount), channel.Label, recipientPhone))
+	created, err := app.customer.CreateTopup(sdk.TopupOptions{
+		PhoneNumber: phoneNumber,
+		Amount:      amount,
+		BankCode:    channel.Code,
+	})
+	if err != nil {
+		return err
+	}
+	createdRows, err := customerResponseRows(created)
+	if err != nil {
+		return err
+	}
+	app.ui.presentReview("Respons pembuatan VA", "Field respons provider ditampilkan apa adanya", createdRows, "info")
+	if !created.Success {
+		return errors.New("provider tidak menerima pembuatan VA top-up")
+	}
+	var createdData struct {
+		PaymentID *string `json:"payment_id"`
+	}
+	if err := json.Unmarshal(created.Data, &createdData); err != nil {
+		return err
+	}
+	if createdData.PaymentID == nil || strings.TrimSpace(*createdData.PaymentID) == "" {
+		return errors.New("respons pembuatan VA tidak berisi payment_id")
+	}
+	createdPaymentID := *createdData.PaymentID
+	var order sdk.CustomerResponse
+	for attempt := 0; attempt < 3; attempt++ {
+		app.ui.setHTTPEvent("Instruksi pembayaran VA", fmt.Sprintf("Memuat status order dari payment_id (percobaan %d/3).", attempt+1))
+		order, err = app.customer.GetTopupOrderStatus(createdPaymentID)
+		if err == nil {
+			break
+		}
+		var apiError *sdk.GMAAPIError
+		if !errors.As(err, &apiError) || apiError.Status != http.StatusNotFound || attempt == 2 {
+			return err
+		}
+		time.Sleep(2 * time.Second)
+	}
+	return app.presentVATopupOrder(order, createdPaymentID)
 }
 
 func (app *demoApp) savedRecipientTransferMenu() error {
@@ -6340,7 +6769,7 @@ func (app *demoApp) run() error {
 			{Title: "♡ Buat pembayaran QRIS", Help: "Buat link pembayaran untuk pelanggan."},
 			{Title: "✧ Transaksi", Help: "Cari pembayaran, batalkan, atau kembalikan dana.", NoPause: true},
 			{Title: "❀ Pencairan", Help: "Periksa saldo, kelola rekening, dan ajukan pencairan.", NoPause: true},
-			{Title: "❥ Transfer", Help: "Kirim saldo GoPay Wallet ke GoPay/e-wallet atau rekening bank.", NoPause: true},
+			{Title: "❥ Transfer", Help: "Top-up VA atau transfer saldo GoPay Wallet ke tujuan.", NoPause: true},
 			{Title: "✦ GoPay Wallet", Help: "Lihat saldo dan kelola transfer GoPay Customer Web.", NoPause: true},
 			{Title: "❁ Aktivitas GoBiz", Help: "Masuk ke GoBiz dan lihat transaksi terbaru."},
 			{Title: "♪ Akun & koneksi", Help: "Hubungkan akun atau lihat status sesi.", NoPause: true},

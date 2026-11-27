@@ -6,6 +6,7 @@ Each surface wraps responses in its own envelope. Authentication failures at the
 | --------------------- | --------------------------------------------------------- | ----------------------------------- |
 | GoPay Merchant App    | Merchant envelope (`success`, `errors`, `action`, `data`) | [Merchant](#gopay-merchant-app)     |
 | GoPay App Web         | App Web envelope (`data`, `success`, `errors`)            | [App Web](#gopay-app-web)           |
+| GoPay Customer VA top-up | Customer envelope (`data`, `success`, `errors`)         | [Customer VA top-up](#gopay-customer-va-top-up) |
 | GoBiz Web login/token | GoID envelope                                             | [GoID](#goid)                       |
 | GoBiz Web journals    | Journal validation envelope for validation errors         | [Journals](#journal-validation)     |
 | GoTo Auth             | Auth envelope                                             | [Authentication](authentication.md) |
@@ -122,6 +123,15 @@ Successful and business-error responses use this envelope:
 | `message_severity` | string            | Optional |
 
 Gateway authentication failures may instead return a direct body such as `{ "message": "Invalid/Expired token" }`.
+
+## GoPay Customer VA top-up
+
+The VA top-up endpoints use the same customer response envelope and return the
+provider's complete `data` value. Go's `CustomerResponse.Data` is
+`json.RawMessage`; JavaScript returns the parsed object intact; TypeScript uses
+`CustomerRawResponse`. The top-up methods inspect only fields needed to build
+the next request and leave all other provider fields available to the caller.
+See [the VA top-up contract](va-topup.md).
 
 ## GoID
 

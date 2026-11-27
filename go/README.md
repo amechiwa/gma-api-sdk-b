@@ -1303,6 +1303,146 @@ customer.UseCredentials(gma.GoPayCustomerTokenUpdate{
 
 Omitting `IdentityToken` (`nil`) **retains the existing identity token**. Supplying a pointer to `""` clears it. The method updates the in-memory Customer Web token set and emits change events; it does not persist values.
 
+### 7.8 Virtual-account top-up: create an order and read its instructions
+
+The VA top-up methods use the GoPay Customer credentials and Customer Web
+headers already held by `client.GopayCustomer()`. The channel listing and
+transfer/order routes use `CustomerIdentityBaseURL` (`customer.gopayapi.com`);
+recipient lookup uses the existing Customer Web host. Response `Data` remains
+the complete provider JSON value.
+
+| Method | Signature | Input and result |
+| --- | --- | --- |
+| `ListTopupChannels` | `() (CustomerResponse, error)` | Lists top-up channel choices and destination context. |
+| `FindTopupRecipient` | `(phoneNumber string) (CustomerResponse, error)` | Resolves an Indonesian phone number and returns the full profile response. |
+| `GetTopupSettings` | `(TopupSettingsOptions) (CustomerResponse, error)` | Requires `DestinationID`, `DestinationType`, `BankCode`, and digits-only `PhoneNumber`. |
+| `GetTopupFee` | `(TopupFeeOptions) (CustomerResponse, error)` | Requires destination values, `CompanyCode`, `BankCode`, and a positive safe-integer amount. |
+| `CreateTopup` | `(TopupOptions) (CustomerResponse, error)` | Requires `PhoneNumber`, positive safe-integer `Amount`, and channel-token `BankCode`; accepts optional `IdempotencyKey`. |
+| `GetTopupOrderHistory` | `(...int) (CustomerResponse, error)` | Optional limit from 1 to 100; defaults to 20. |
+| `GetTopupOrderStatus` | `(paymentID string) (CustomerResponse, error)` | Reads order details for one payment ID. |
+
+```go
+func appendProviderRows(value any, path string, rows *[][2]string) {
+    switch item := value.(type) {
+    case map[string]any:
+        keys := make([]string, 0, len(item))
+        for key := range item { keys = append(keys, key) }
+        sort.Strings(keys)
+        if len(keys) == 0 { *rows = append(*rows, [2]string{path, "{}"}); return }
+        for _, key := range keys { appendProviderRows(item[key], path+"."+key, rows) }
+    case []any:
+        if len(item) == 0 { *rows = append(*rows, [2]string{path, "[]"}); return }
+        for index, entry := range item {
+            appendProviderRows(entry, fmt.Sprintf("%s[%d]", path, index), rows)
+        }
+    case nil:
+        *rows = append(*rows, [2]string{path, "null"})
+    default:
+        *rows = append(*rows, [2]string{path, fmt.Sprint(item)})
+    }
+}
+
+func renderCustomerResponse(response gma.CustomerResponse) error {
+    encoded, err := json.Marshal(response)
+    if err != nil { return err }
+    decoder := json.NewDecoder(bytes.NewReader(encoded))
+    decoder.UseNumber()
+    var value any
+    if err := decoder.Decode(&value); err != nil { return err }
+    rows := make([][2]string, 0)
+    appendProviderRows(value, "response", &rows)
+    for _, row := range rows { fmt.Printf("%s: %s\n", row[0], row[1]) }
+    return nil
+}
+
+channels, err := customer.ListTopupChannels()
+if err != nil { return err }
+if err := renderCustomerResponse(channels); err != nil { return err }
+if !channels.Success { return fmt.Errorf("VA channels unavailable") }
+// The example picker selects a VA tile's selected_id from this full response.
+selectedChannelToken := selectedChannelTokenChosenByUser
+
+recipient, err := customer.FindTopupRecipient(phoneNumberSelectedByUser)
+if err != nil { return err }
+if err := renderCustomerResponse(recipient); err != nil { return err }
+if !recipient.Success { return fmt.Errorf("GoPay recipient unavailable") }
+var recipientData struct {
+    Name *string `json:"name"`
+    KYCName *string `json:"kyc_name"`
+    PhoneNumber *string `json:"phone_number"`
+}
+if err := json.Unmarshal(recipient.Data, &recipientData); err != nil { return err }
+if recipientData.Name == nil || recipientData.KYCName == nil || recipientData.PhoneNumber == nil {
+    return fmt.Errorf("recipient response omitted documented fields")
+}
+recipientName := *recipientData.Name
+if strings.TrimSpace(recipientName) == "" { recipientName = *recipientData.KYCName }
+recipientPhone := *recipientData.PhoneNumber
+if strings.TrimSpace(recipientName) == "" || strings.TrimSpace(recipientPhone) == "" {
+    return fmt.Errorf("recipient details are incomplete")
+}
+// Confirm recipientName and recipientPhone before creating the top-up.
+
+created, err := customer.CreateTopup(gma.TopupOptions{
+    PhoneNumber: phoneNumberSelectedByUser,
+    Amount: 50_000,
+    BankCode: selectedChannelToken,
+})
+if err != nil { return err }
+if err := renderCustomerResponse(created); err != nil { return err }
+if !created.Success { return fmt.Errorf("VA order was not accepted") }
+var createdData struct { PaymentID string `json:"payment_id"` }
+if err := json.Unmarshal(created.Data, &createdData); err != nil { return err }
+if strings.TrimSpace(createdData.PaymentID) == "" {
+    return fmt.Errorf("create response omitted payment_id")
+}
+
+var order gma.CustomerResponse
+for attempt := 0; attempt < 3; attempt++ {
+    order, err = customer.GetTopupOrderStatus(createdData.PaymentID)
+    if err == nil { break }
+    var apiError *gma.GMAAPIError
+    if !errors.As(err, &apiError) || apiError.Status != http.StatusNotFound || attempt == 2 {
+        return err
+    }
+    time.Sleep(2 * time.Second)
+}
+if err := renderCustomerResponse(order); err != nil { return err }
+if !order.Success { return fmt.Errorf("VA order details are unavailable") }
+var orderData struct {
+    PaymentID json.RawMessage `json:"payment_id"`
+    Status *string `json:"status"`
+}
+if err := json.Unmarshal(order.Data, &orderData); err != nil { return err }
+if orderData.Status == nil { return fmt.Errorf("provider response omitted status") }
+if len(orderData.PaymentID) > 0 {
+    var returnedPaymentID string
+    if err := json.Unmarshal(orderData.PaymentID, &returnedPaymentID); err != nil { return err }
+    if returnedPaymentID != createdData.PaymentID { return fmt.Errorf("order payment_id mismatch") }
+}
+
+history, err := customer.GetTopupOrderHistory()
+if err != nil { return err }
+if err := renderCustomerResponse(history); err != nil { return err }
+if !history.Success { return fmt.Errorf("top-up order history is unavailable") }
+```
+
+`CreateTopup` resolves the recipient, reads channel context, checks settings and
+amount limits, reads the fee, then posts the VA order. `ListTopupChannels` is
+available when an application needs to show channel choices before creation;
+the create method loads that context again. Pass a stable caller-owned
+`IdempotencyKey` when retrying an uncertain create. When omitted, the SDK makes
+one for that create call; it does not retry after a timeout. Order details can
+take time to appear after creation. The example retries only a `404`, at most
+twice after the first read, with a two-second gap. The SDK does not repeat
+order-status reads to wait for an order; each call uses the normal customer
+session refresh behavior.
+
+The lower-level methods `FindTopupRecipient`, `GetTopupSettings`, and
+`GetTopupFee` expose their complete responses for applications that need to
+present each preparation step. The full wire contract is in
+[the VA top-up API reference](../api/va-topup.md).
+
 ---
 
 ## 8. GoBiz Web: access and business activity
@@ -1597,6 +1737,9 @@ Unlike the TypeScript interface, `GMAAPIError` in Go is a **concrete struct impl
 | `VerifyTransferPIN` | Nonblank challenge ID, client ID, and PIN. |
 | `VerifyBankRecipient` | Nonblank bank code and account number. |
 | `FindGoPayRecipient` | Nonblank phone; 8–15 digits after filtering punctuation. |
+| `CreateTopup` | Positive whole-IDR safe integer and nonblank virtual-account channel token; service amount limits also apply. |
+| `GetTopupOrderHistory` | At most one limit; the default is 20 and the supported range is 1–100. |
+| `GetTopupOrderStatus` | Nonblank payment ID. |
 | `StartSignIn`, `SignIn` | Nonblank email; `SignIn` additionally requires a nonblank password. |
 | `RefreshMerchantSession`, GoBiz `RefreshSession` | Existing service-specific refresh token is required. |
 | `RefreshWalletSession` | The request struct declares the fields; the implementation does not locally validate every nonempty value. |
@@ -1615,7 +1758,7 @@ These are **local implementation rules**, not exhaustive provider eligibility re
 ---
 ## 12. Public method index
 
-The library exposes **45 service operations**: 23 for Merchant App, 17 for Customer Web, and 5 for GoBiz Web. The index below follows the service implementations, while sections 2–8 contain the actual use cases, arguments, results, and validation. The service accessors themselves are described in section 1.
+The library exposes **52 service operations**: 23 for Merchant App, 24 for Customer Web, and 5 for GoBiz Web. The index below follows the service implementations, while sections 2–8 contain the actual use cases, arguments, results, and validation. The service accessors themselves are described in section 1.
 
 ### `client.GMA()` — 23 operations
 
@@ -1645,7 +1788,7 @@ The library exposes **45 service operations**: 23 for Merchant App, 17 for Custo
 | `AddPayoutBankAccount` | [5.5](#55-addpayoutbankaccountrequest--register-a-receiving-bank) |
 | `ConfirmPayoutBankAccount` | [5.6](#56-confirmpayoutbankaccountrequest--complete-receiving-bank-setup) |
 
-### `client.GopayCustomer()` — 17 operations
+### `client.GopayCustomer()` — 24 operations
 
 | Operation | Guide |
 | --- | --- |
@@ -1666,6 +1809,13 @@ The library exposes **45 service operations**: 23 for Merchant App, 17 for Custo
 | `VerifyBankRecipient` | [6.10](#610-verifybankrecipientrequest--confirm-the-receiving-account) |
 | `FindGoPayRecipient` | [6.11](#611-findgopayrecipientrequest--find-a-gopay-account-by-phone) |
 | `UseCredentials` | [7.7](#77-usecredentialstokens--restore-customer-web-credentials) |
+| `ListTopupChannels` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
+| `FindTopupRecipient` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
+| `GetTopupSettings` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
+| `GetTopupFee` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
+| `CreateTopup` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
+| `GetTopupOrderHistory` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
+| `GetTopupOrderStatus` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
 
 ### `client.GobizWeb()` — 5 operations
 
@@ -1691,7 +1841,7 @@ The library exposes **45 service operations**: 23 for Merchant App, 17 for Custo
 
 ## 13. Exported types and constants
 
-The supplied `gma` file declares **89 exported Go types**, including service structs, request models, result envelopes, and event models. The sections below enumerate **all 89 by their exact Go identifiers**, rather than inventing TypeScript-only generic or response types.
+The supplied `gma` file declares **92 exported Go types**, including service structs, request models, result envelopes, and event models. The sections below enumerate **all 92 by their exact Go identifiers**, rather than inventing TypeScript-only generic or response types.
 
 ### Exported constants and constructor
 
@@ -1836,6 +1986,9 @@ The supplied `gma` file declares **89 exported Go types**, including service str
 | `TransferSettingsOptions` | Destination form, amount, route, currency, and beneficiary context. |
 | `SourceAccountsOptions` | Funding-source lookup for beneficiary or direct destination. |
 | `TransferFeeOptions` | Funding option token, destination account, source method, and amount. |
+| `TopupOptions` | GoPay phone, whole-IDR amount, virtual-account channel token, and optional idempotency key. |
+| `TopupSettingsOptions` | Destination, channel token, and phone used for VA top-up limits. |
+| `TopupFeeOptions` | Destination, channel token, company code, and amount used for VA top-up fees. |
 | `TransferSource` | Transfer funding method and authorized payment option token. |
 | `TransferDestination` | Optional pointer fields for beneficiary, phone, or direct-account route. |
 | `TransferAmount` | Positive integer amount and currency. |
