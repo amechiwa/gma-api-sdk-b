@@ -134,8 +134,13 @@ POST /v1/transfers data:
 
 `GET /v1/customer/payment-options/va-providers` returns bank choices under
 `data.section_items[].data[]`. Each item contains a provider `type`, a `token`
-to pass as the selected VA bank code, and a display label at
-`display.title_v1.value`.
+containing Base64-encoded JSON, and a display label at
+`display.title_v1.value`. Decode the token without changing case, read its
+`type`, and lowercase that bank name for the transfer API. For example, a
+provider with `type: "BCA_VA"` has token JSON `{ "type": "BCA", "mode": "VA", ... }`
+and the transfer request uses `payment_option_token: "bca"`. The SDK
+normalizes original catalogue tokens and plain bank codes through
+`NormalizeTopupBankCode` / `normalizeTopupBankCode`.
 
 `GET /v1/transfers/accounts` is recipient and amount specific. Its
 `data.methods` can contain non-VA options such as debit methods as well as an

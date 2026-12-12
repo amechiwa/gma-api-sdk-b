@@ -1657,7 +1657,11 @@ Before each top-up request, the client renews a readable expired Customer Web
 identity JWT using the GoPay Merchant App access token. Use the recipient and
 amount-specific funding response to confirm that `VIRTUAL_ACCOUNT` is
 available. Choose the bank from `listTopupChannels()`;
-each catalogue item's `token` is the bank code passed to `createTopup`. The
+each catalogue item's `token` is case-sensitive Base64 JSON.
+`normalizeTopupBankCode` decodes its bank `type` (for example, `BCA` to `bca`).
+The SDK accepts either that original token or the decoded bank code and sends
+only the bank code in settings, fee, and create requests. Never lowercase the
+catalogue token. The
 other entries under `methods` (such as OneKlik and direct debit) are not VA
 banks. `createTopup` resolves the preferred `CUSTOMER_TOPUP` destination and
 checks the amount before submitting.
@@ -1665,7 +1669,8 @@ checks the amount before submitting.
 ```js
 const channels = await customer.listTopupChannels();
 if (!channels.success) throw new Error("VA bank catalogue unavailable");
-// Choose from channels.data.section_items[].data[] and use the selected token.
+// Choose from channels.data.section_items[].data[].
+// const selectedBankCode = normalizeTopupBankCode(selectedProviderToken);
 const funding = await customer.listTopupFundingSources(phoneNumber, amount);
 if (!funding.success) throw new Error("VA funding methods unavailable");
 // Confirm an available methods[].data[] entry has code VIRTUAL_ACCOUNT.

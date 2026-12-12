@@ -3608,7 +3608,7 @@ function parseVATopupChannels(response) {
     const choices = new Map();
     for (const section of response.data?.section_items ?? []) {
         for (const provider of section.data ?? []) {
-            const code = typeof provider.token === "string" ? provider.token.trim().toLowerCase() : "";
+            const code = typeof provider.token === "string" ? Gma.normalizeTopupBankCode(provider.token) : "";
             if (!code || choices.has(code)) continue;
             const title = provider.display?.title_v1?.value;
             const type = typeof provider.type === "string" ? provider.type : "";

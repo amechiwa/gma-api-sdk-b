@@ -72,6 +72,23 @@ const CUSTOMER_WEB_USER_AGENT = "Mozilla/5.0 (Linux; Android 13; 2201117TY Build
 const GOBIZ_WEB_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5_1 like Mac OS X) " +
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 " +
     "Mobile/15E148 Safari/604.1";
+function normalizeTopupBankCode(value) {
+    const token = value.trim();
+    let code = token;
+    if (token.startsWith("ey")) {
+        let provider;
+        try { provider = JSON.parse(Buffer.from(token, "base64").toString("utf8")); }
+        catch { throw new TypeError("invalid VA provider token; pass the original catalogue token or bank code"); }
+        if (typeof provider.type !== "string" || !["VA", "BILL_PAYMENT"].includes(provider.mode))
+            throw new TypeError("invalid VA provider token");
+        code = provider.type;
+    }
+    code = code.toLowerCase();
+    if (!/^[a-z0-9_]+$/.test(code)) throw new TypeError("invalid virtual-account bank code");
+    return code;
+}
+exports.normalizeTopupBankCode = normalizeTopupBankCode;
+
 const TOPUP_WEBVIEW_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) " +
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 " +
     "Mobile/15E148 Safari/604.1";
@@ -1595,7 +1612,7 @@ class GopayClient {
                 ["dest_id", options.destinationId],
                 ["dest_type", options.destinationType],
                 ["src_method", "VIRTUAL_ACCOUNT"],
-                ["src_token", options.bankCode.trim().toLowerCase()],
+                ["src_token", normalizeTopupBankCode(options.bankCode)],
                 ["beneficiary_id", options.phoneNumber],
                 ["beneficiary_id_type", "PHONE_NUMBER"],
                 ["disable_gift_banner", "false"],
@@ -1618,7 +1635,7 @@ class GopayClient {
             const url = new URL("/v1/transfers/fee", this.customerWebBaseUrl + "/");
             const query = [
                 ["source_method", "VIRTUAL_ACCOUNT"],
-                ["payment_option_token", options.bankCode.trim().toLowerCase()],
+                ["payment_option_token", normalizeTopupBankCode(options.bankCode)],
                 ["destination_id", options.destinationId],
                 ["destination_id_type", options.destinationType],
                 ["company_code", options.companyCode],
@@ -1632,7 +1649,7 @@ class GopayClient {
         const createTopup = async (options) => {
             if (!Number.isSafeInteger(options.amount) || options.amount <= 0)
                 throw new TypeError("amount must be a positive whole IDR value");
-            const bankCode = options.bankCode.trim().toLowerCase();
+            const bankCode = normalizeTopupBankCode(options.bankCode);
             if (!bankCode)
                 throw new TypeError("a virtual-account channel is required");
             const recipient = await findTopupRecipient(options.phoneNumber);

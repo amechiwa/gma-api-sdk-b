@@ -4282,7 +4282,7 @@ function parseVATopupChannels(response: Gma.CustomerRawResponse): TopupChannelCh
     const providers = Array.isArray(section.data) ? section.data : [];
     for (const rawProvider of providers) {
       const provider = topupRecordOrEmpty(rawProvider);
-      const code = typeof provider.token === "string" ? provider.token.trim().toLowerCase() : "";
+      const code = typeof provider.token === "string" ? Gma.normalizeTopupBankCode(provider.token) : "";
       if (!code || choices.has(code)) continue;
       const display = topupRecordOrEmpty(provider.display);
       const titleV1 = topupRecordOrEmpty(display.title_v1);

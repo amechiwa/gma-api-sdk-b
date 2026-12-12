@@ -5488,7 +5488,10 @@ func parseVATopupChannels(data json.RawMessage) ([]vaTopupChannel, error) {
 	seen := make(map[string]bool)
 	for _, section := range catalogue.SectionItems {
 		for _, provider := range section.Data {
-			code := strings.ToLower(strings.TrimSpace(provider.Token))
+			code, err := sdk.NormalizeTopupBankCode(provider.Token)
+			if err != nil {
+				return nil, fmt.Errorf("decode VA provider %s: %w", provider.Type, err)
+			}
 			if code == "" || seen[code] {
 				continue
 			}

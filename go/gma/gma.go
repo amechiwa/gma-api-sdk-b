@@ -1284,6 +1284,41 @@ type TransferFeeOptions struct {
 	CompanyCode        string
 }
 
+// NormalizeTopupBankCode accepts a bank code or an unmodified VA catalogue token.
+// Catalogue tokens contain case-sensitive Base64 JSON, not a transfer bank code.
+func NormalizeTopupBankCode(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	code := value
+	if strings.HasPrefix(value, "ey") {
+		var decoded []byte
+		var err error
+		for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+			decoded, err = encoding.DecodeString(value)
+			if err == nil {
+				break
+			}
+		}
+		var provider struct {
+			Type string `json:"type"`
+			Mode string `json:"mode"`
+		}
+		if err != nil || json.Unmarshal(decoded, &provider) != nil || (provider.Mode != "VA" && provider.Mode != "BILL_PAYMENT") {
+			return "", errors.New("invalid VA provider token; pass the original catalogue token or bank code")
+		}
+		code = provider.Type
+	}
+	code = strings.ToLower(code)
+	if code == "" {
+		return "", errors.New("a virtual-account bank code is required")
+	}
+	for _, r := range code {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_') {
+			return "", errors.New("invalid virtual-account bank code")
+		}
+	}
+	return code, nil
+}
+
 // TopupOptions describes a virtual-account top-up to a GoPay recipient.
 // Amount is expressed in whole IDR and BankCode identifies the VA channel.
 type TopupOptions struct {
@@ -3252,13 +3287,17 @@ func (s *GoPayCustomerService) GetTopupSettings(options TopupSettingsOptions) (C
 	if strings.TrimSpace(options.PhoneNumber) == "" {
 		return CustomerResponse{}, fmt.Errorf("phoneNumber is required")
 	}
+	bankCode, err := NormalizeTopupBankCode(options.BankCode)
+	if err != nil {
+		return CustomerResponse{}, err
+	}
 	requestURL := appendURLSearchParams(
 		s.client.customerURL("/v1/transfers/settings"),
 		queryParameter{name: "flow", value: "UMT"},
 		queryParameter{name: "dest_id", value: options.DestinationID},
 		queryParameter{name: "dest_type", value: options.DestinationType},
 		queryParameter{name: "src_method", value: "VIRTUAL_ACCOUNT"},
-		queryParameter{name: "src_token", value: strings.ToLower(strings.TrimSpace(options.BankCode))},
+		queryParameter{name: "src_token", value: bankCode},
 		queryParameter{name: "beneficiary_id", value: options.PhoneNumber},
 		queryParameter{name: "beneficiary_id_type", value: "PHONE_NUMBER"},
 		queryParameter{name: "disable_gift_banner", value: "false"},
@@ -3284,10 +3323,14 @@ func (s *GoPayCustomerService) GetTopupFee(options TopupFeeOptions) (CustomerRes
 	if options.Amount <= 0 || options.Amount > 9007199254740991 {
 		return CustomerResponse{}, fmt.Errorf("amount must be a positive safe integer")
 	}
+	bankCode, err := NormalizeTopupBankCode(options.BankCode)
+	if err != nil {
+		return CustomerResponse{}, err
+	}
 	requestURL := appendURLSearchParams(
 		s.client.customerURL("/v1/transfers/fee"),
 		queryParameter{name: "source_method", value: "VIRTUAL_ACCOUNT"},
-		queryParameter{name: "payment_option_token", value: strings.ToLower(strings.TrimSpace(options.BankCode))},
+		queryParameter{name: "payment_option_token", value: bankCode},
 		queryParameter{name: "destination_id", value: options.DestinationID},
 		queryParameter{name: "destination_id_type", value: options.DestinationType},
 		queryParameter{name: "company_code", value: options.CompanyCode},
@@ -3305,9 +3348,9 @@ func (s *GoPayCustomerService) CreateTopup(options TopupOptions) (CustomerRespon
 	if options.Amount <= 0 || options.Amount > 9007199254740991 {
 		return empty, fmt.Errorf("amount must be a positive whole IDR value")
 	}
-	bankCode := strings.ToLower(strings.TrimSpace(options.BankCode))
-	if bankCode == "" {
-		return empty, fmt.Errorf("a virtual-account channel is required")
+	bankCode, err := NormalizeTopupBankCode(options.BankCode)
+	if err != nil {
+		return empty, err
 	}
 
 	recipient, err := s.FindTopupRecipient(options.PhoneNumber)

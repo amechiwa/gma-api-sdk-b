@@ -1323,7 +1323,11 @@ Before each top-up request, the client renews a readable expired Customer Web
 identity JWT using the GoPay Merchant App access token. Use the recipient and
 amount-specific funding response to confirm that `VIRTUAL_ACCOUNT` is
 available. Choose the bank from `ListTopupChannels()`;
-each catalogue item's `token` is the bank code passed to `CreateTopup`. The
+each catalogue item's `token` is case-sensitive Base64 JSON.
+`NormalizeTopupBankCode` decodes its bank `type` (for example, `BCA` to `bca`).
+The SDK accepts either that original token or the decoded bank code and sends
+only the bank code in settings, fee, and create requests. Never lowercase the
+catalogue token. The
 other entries under `methods` (such as OneKlik and direct debit) are not VA
 banks. `CreateTopup` resolves the preferred `CUSTOMER_TOPUP` destination and
 checks the amount before submitting.
@@ -1332,7 +1336,8 @@ checks the amount before submitting.
 channels, err := customer.ListTopupChannels()
 if err != nil { return err }
 if !channels.Success { return fmt.Errorf("VA bank catalogue unavailable") }
-// Choose from channels.Data.section_items[].data[] and use the selected token.
+// Choose from channels.Data.section_items[].data[].
+// selectedBankCode, err := gma.NormalizeTopupBankCode(selectedProviderToken)
 funding, err := customer.ListTopupFundingSources(phoneNumber, amount)
 if err != nil { return err }
 if !funding.Success { return fmt.Errorf("VA funding methods unavailable") }
