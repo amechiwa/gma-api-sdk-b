@@ -4269,17 +4269,11 @@ function providerResponseRows(
 
 function parseVATopupChannels(response: Gma.CustomerResponse<Gma.TransferAccountsData>): TopupChannelChoice[] {
   const choices = new Map<string, TopupChannelChoice>();
-  const banks = new Set(["bca", "bri", "bca_blu"]);
-  for (const [groups, bankMethods] of [
-    [response.data?.virtual_accounts, false],
-    [response.data?.methods, true],
-  ] as const) {
-    for (const group of groups ?? []) {
-      for (const account of group.data ?? []) {
-        const code = (account.code || (bankMethods ? "" : account.id) || "").trim().toLowerCase();
-        if (!code || !account.is_available || (bankMethods && !banks.has(code)) || choices.has(code)) continue;
-        choices.set(code, { code, label: account.display?.title?.trim() || code.toUpperCase() });
-      }
+  for (const group of response.data?.virtual_accounts ?? []) {
+    for (const account of group.data ?? []) {
+      const code = (account.code || account.id || "").trim().toLowerCase();
+      if (!code || !account.is_available || choices.has(code)) continue;
+      choices.set(code, { code, label: account.display?.title?.trim() || code.toUpperCase() });
     }
   }
   return [...choices.values()];
