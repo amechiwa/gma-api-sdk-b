@@ -1560,8 +1560,6 @@ banks. `createTopup` resolves the preferred `CUSTOMER_TOPUP` destination and
 checks the amount before submitting.
 
 ```js
-const amount = 10_000; // Verified successful BCA example amount.
-const selectedBankCode = "bca";
 const channels = await customer.listTopupChannels();
 if (!channels.success) throw new Error("VA bank catalogue unavailable");
 // Choose from channels.data.section_items[].data[] and use the selected token.
@@ -1579,9 +1577,8 @@ if (!created.success) throw new Error("VA order was not accepted");
 // details and retries a short-lived GoPay-14001 response.
 ```
 
-The verified successful create used `amount: 10_000` and `bankCode: "bca"`.
-The interactive example defaults to Rp10.000 and puts BCA first in the VA
-picker; the user can still choose a different amount or bank.
+The interactive example asks for the amount and lets the user choose any bank
+returned by the VA provider catalogue.
 
 Keep a stable idempotency key when reconciling an uncertain create. The SDK
 generates one when omitted. Creation responses may contain `va_number` and

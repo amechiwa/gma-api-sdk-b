@@ -5497,12 +5497,7 @@ func parseVATopupChannels(data json.RawMessage) ([]vaTopupChannel, error) {
 			if label == "" {
 				label = firstNonEmptyDemo(strings.ReplaceAll(provider.Type, "_", " "), strings.ToUpper(code))
 			}
-			channel := vaTopupChannel{Label: label, Code: code}
-			if code == "bca" {
-				channels = append([]vaTopupChannel{channel}, channels...)
-			} else {
-				channels = append(channels, channel)
-			}
+			channels = append(channels, vaTopupChannel{Label: label, Code: code})
 		}
 	}
 	return channels, nil
@@ -5623,7 +5618,7 @@ func (app *demoApp) topupVirtualAccount() error {
 		return nil
 	}
 
-	amount, err := app.askAmount("Nominal top-up · uji 2xx Rp10.000", 10000)
+	amount, err := app.askAmount("Nominal top-up")
 	if err != nil {
 		return err
 	}
@@ -5671,13 +5666,17 @@ func (app *demoApp) topupVirtualAccount() error {
 		return errors.New("provider tidak menerima pembuatan VA top-up")
 	}
 	var createdData struct {
-		PaymentID *string `json:"payment_id"`
+		PaymentID *string         `json:"payment_id"`
+		VANumber  json.RawMessage `json:"va_number"`
 	}
 	if err := json.Unmarshal(created.Data, &createdData); err != nil {
 		return err
 	}
 	if createdData.PaymentID == nil || strings.TrimSpace(*createdData.PaymentID) == "" {
 		return errors.New("respons pembuatan VA tidak berisi payment_id")
+	}
+	if strings.TrimSpace(rawScalarText(createdData.VANumber)) != "" {
+		return nil
 	}
 	if err := app.showTopupOrder(*createdData.PaymentID); err != nil {
 		return fmt.Errorf("VA top-up berhasil dibuat, tetapi detail order belum tersedia: %w", err)

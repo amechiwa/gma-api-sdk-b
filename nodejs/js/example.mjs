@@ -3618,7 +3618,7 @@ function parseVATopupChannels(response) {
             choices.set(code, { code, label });
         }
     }
-    return [...choices.values()].sort((left, right) => left.code === "bca" ? -1 : right.code === "bca" ? 1 : 0);
+    return [...choices.values()];
 }
 function hasAvailableVATopupMethod(response) {
     const hasListedVA = (response.data?.virtual_accounts ?? []).some((group) => (group.data ?? [])
@@ -3688,7 +3688,7 @@ async function topupViaVirtualAccount() {
     if (!(await askYesNo(`Lanjutkan top-up ke ${recipientName} (${recipientPhone})?`)))
         return;
 
-    const amount = await askNumber("Nominal top-up IDR · uji 2xx Rp10.000", 10000);
+    const amount = await askNumber("Nominal top-up IDR");
     const catalogue = await httpEvent({
         title: "Daftar bank VA top-up",
         method: "GET",
@@ -3745,6 +3745,8 @@ async function topupViaVirtualAccount() {
     if (typeof paymentId !== "string" || !paymentId.trim()) {
         throw new Error("Respons pembuatan VA tidak berisi payment_id.");
     }
+    const vaNumber = createdData.va_number;
+    if ((typeof vaNumber === "string" && vaNumber.trim()) || typeof vaNumber === "number") return;
     try {
         await showTopupOrder(paymentId.trim());
     } catch (error) {
