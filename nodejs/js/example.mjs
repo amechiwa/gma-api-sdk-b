@@ -250,7 +250,12 @@ function drawLine(x, y, line, fade = 1, base = T.panel) {
 }
 function wrapSpans(spans, width, cont = [{ t: "  " }]) {
     width = Math.max(8, width);
-    const contLen = cont.reduce((a, s) => a + s.t.length, 0);
+    let contLen = cont.reduce((a, s) => a + s.t.length, 0);
+    // Leave room for at least one character after a line break so wrapping progresses.
+    if (contLen >= width) {
+        cont = [];
+        contLen = 0;
+    }
     const out = [];
     let cur = [];
     let len = 0;
@@ -1408,11 +1413,12 @@ function flattenBlocks(w) {
                 ],
             });
             for (const [k, v] of b.rows) {
+                const keyWidth = Math.min(lw, Math.max(0, Math.floor(w / 2) - 4));
                 for (const l of wrapSpans([
                     { t: "│ ", s: { fg: c } },
-                    { t: k.padEnd(lw) + "  ", s: { fg: T.dim } },
+                    { t: k.padEnd(keyWidth) + "  ", s: { fg: T.dim } },
                     { t: v, s: { b: true } },
-                ], w, [{ t: "│ ", s: { fg: c } }, { t: " ".repeat(lw + 2) }]))
+                ], w, [{ t: "│ ", s: { fg: c } }, { t: " ".repeat(keyWidth + 2) }]))
                     out.push({ line: l, born: b.born });
             }
             out.push({ born: b.born, line: [{ t: "╰─✿", s: { fg: c } }] });

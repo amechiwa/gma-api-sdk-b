@@ -701,6 +701,10 @@ func uiLineWidth(line uiLine) int {
 }
 func uiWrap(line uiLine, width int, cont uiLine) []uiLine {
 	width = maxUI(8, width)
+	// Leave room for at least one rune after a line break so wrapping always progresses.
+	if uiLineWidth(cont) >= width {
+		cont = nil
+	}
 	out := make([]uiLine, 0, 2)
 	cur := uiLine{}
 	used := 0
@@ -1193,10 +1197,11 @@ func (ui *terminalUI) flattenBlocks(width int, now time.Time) []uiFlat {
 			for _, kv := range card.ReviewRows {
 				maxKey = maxUI(maxKey, uirunes(kv[0]))
 			}
+			keyWidth := minUI(maxKey, maxUI(0, width/2-4))
 			out = append(out, uiFlat{line: uiLine{uiColored("╭─ ♡ ", c), uiBoldSpan(card.Title, c), uiColored(" ♡", c)}, born: ref.born})
 			for _, kv := range card.ReviewRows {
-				line := uiLine{uiColored("│ ", c), uiColored(kv[0]+strings.Repeat(" ", maxUI(0, maxKey-uirunes(kv[0])))+"  ", uiDim), uiBoldSpan(kv[1], uiText)}
-				cont := uiLine{uiColored("│ ", c), uiPlain(strings.Repeat(" ", maxKey+2))}
+				line := uiLine{uiColored("│ ", c), uiColored(kv[0]+strings.Repeat(" ", maxUI(0, keyWidth-uirunes(kv[0])))+"  ", uiDim), uiBoldSpan(kv[1], uiText)}
+				cont := uiLine{uiColored("│ ", c), uiPlain(strings.Repeat(" ", keyWidth+2))}
 				for _, wrapped := range uiWrap(line, width, cont) {
 					out = append(out, uiFlat{line: wrapped, born: ref.born})
 				}
