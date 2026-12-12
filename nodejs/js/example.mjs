@@ -3606,22 +3606,25 @@ function providerResponseRows(value, path = "response", rows = []) {
 }
 function parseVATopupChannels(response) {
     const choices = new Map();
-    for (const group of response.data?.virtual_accounts ?? []) {
-        for (const account of group.data ?? []) {
-            const code = (account.code || account.id || "").trim().toLowerCase();
-            if (!code || !account.is_available || choices.has(code)) continue;
-            choices.set(code, { code, label: account.display?.title?.trim() || code.toUpperCase() });
-        }
-    }
-    const banks = new Set(["bca", "bri", "bca_blu"]);
-    for (const group of response.data?.methods ?? []) {
-        for (const account of group.data ?? []) {
-            const code = (account.code || "").trim().toLowerCase();
-            if (!code || !account.is_available || !banks.has(code) || choices.has(code)) continue;
-            choices.set(code, { code, label: account.display?.title?.trim() || code.toUpperCase() });
+    for (const section of response.data?.section_items ?? []) {
+        for (const provider of section.data ?? []) {
+            const code = typeof provider.token === "string" ? provider.token.trim().toLowerCase() : "";
+            if (!code || choices.has(code)) continue;
+            const title = provider.display?.title_v1?.value;
+            const type = typeof provider.type === "string" ? provider.type : "";
+            const label = typeof title === "string" && title.trim()
+                ? title.trim()
+                : type.replaceAll("_", " ") || code.toUpperCase();
+            choices.set(code, { code, label });
         }
     }
     return [...choices.values()];
+}
+function hasAvailableVATopupMethod(response) {
+    const hasListedVA = (response.data?.virtual_accounts ?? []).some((group) => (group.data ?? [])
+        .some((account) => account.is_available === true));
+    return hasListedVA || (response.data?.methods ?? []).some((group) => (group.data ?? [])
+        .some((method) => method.code?.trim().toUpperCase() === "VIRTUAL_ACCOUNT" && method.is_available === true));
 }
 
 function parseVATopupOrder(response) {
@@ -3687,20 +3690,33 @@ async function topupViaVirtualAccount() {
 
     const amount = await askNumber("Nominal top-up IDR");
     const funding = await httpEvent({
-        title: "Daftar channel VA top-up",
+        title: "Memeriksa metode VA",
         method: "GET",
         baseUrl: bases.customerWeb,
         path: "/v1/transfers/accounts",
-        details: "Memuat metode pembayaran untuk penerima dan nominal top-up.",
+        details: "Memastikan virtual account tersedia untuk penerima dan nominal ini.",
         call: () => customer.listTopupFundingSources(recipientPhone, amount),
         present: (response) => providerResponseRows(response)
             .map(([key, value]) => `${key}: ${value}`).join("\n"),
     });
     review("Metode pembayaran top-up GoPay", "Field respons provider ditampilkan apa adanya", providerResponseRows(funding), "info");
-    if (!funding.success) throw new Error("Channel VA top-up tidak tersedia.");
-    const channels = parseVATopupChannels(funding);
+    if (!funding.success) throw new Error("Metode VA top-up tidak tersedia.");
+    if (!hasAvailableVATopupMethod(funding))
+        throw new Error("Virtual account tidak tersedia untuk penerima dan nominal ini.");
+    const catalogue = await httpEvent({
+        title: "Daftar bank VA top-up",
+        method: "GET",
+        baseUrl: bases.customerWeb,
+        path: "/v1/customer/payment-options/va-providers",
+        details: "Memuat katalog bank virtual account GoPay.",
+        call: () => customer.listTopupChannels(),
+        present: (response) => parseVATopupChannels(response).map((item) => item.label).join("\n"),
+    });
+    if (!catalogue.success) throw new Error("Katalog bank VA top-up tidak tersedia.");
+    const channels = parseVATopupChannels(catalogue);
     if (!channels.length)
-        throw new Error("Tidak ada channel bank VA yang tersedia untuk nominal ini.");
+        throw new Error("Katalog tidak berisi channel bank VA.");
+    review("Bank VA tersedia", "Pilih channel untuk membuat VA top-up.", channels.map((item) => ["Bank VA", item.label]), "info");
     const channel = await chooseFrom("Pilih channel VA:", channels, (item) => item.label);
     review("Periksa top-up VA", "Pesanan VA dibuat setelah konfirmasi", [
         ["Nomor GoPay", recipientPhone],

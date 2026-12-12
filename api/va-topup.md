@@ -39,8 +39,11 @@ uses the separate Customer Web identity service.
 
 The destination lookup uses the local phone number, `BENEFICIARY_PHONE_NO`, and
 provider `gopay`. Funding uses `CUSTOMER_TOPUP`, the preferred destination's
-account ID and company code, and the requested amount in IDR. The examples
-display the available VA funding sources and read live detail by payment ID.
+account ID and company code, and the requested amount in IDR. The funding
+response confirms that `VIRTUAL_ACCOUNT` is available; the separate VA
+provider catalogue supplies the bank labels and `token` values used when
+creating the order. Entries such as OneKlik and direct debit under `methods`
+are not VA banks.
 
 ## Documented response fields
 
@@ -119,6 +122,18 @@ POST /v1/transfers data:
   va_number?: string
   va_expire_at?: string
 ```
+
+### VA provider catalogue and funding response
+
+`GET /v1/customer/payment-options/va-providers` returns bank choices under
+`data.section_items[].data[]`. Each item contains a provider `type`, a `token`
+to pass as the selected VA bank code, and a display label at
+`display.title_v1.value`.
+
+`GET /v1/transfers/accounts` is recipient and amount specific. Its
+`data.methods` can contain non-VA options such as debit methods as well as an
+`is_available` entry whose `code` is `VIRTUAL_ACCOUNT`. The examples check that
+entry, then build the bank menu from the separate VA provider catalogue.
 
 ### Order detail response
 

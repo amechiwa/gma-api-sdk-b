@@ -5474,59 +5474,104 @@ func (app *demoApp) presentVATopupOrder(response sdk.CustomerResponse, expectedP
 }
 
 func parseVATopupChannels(data json.RawMessage) ([]vaTopupChannel, error) {
-	var funding transferFundingData
-	if err := json.Unmarshal(data, &funding); err != nil {
-		return nil, fmt.Errorf("decode VA channel list: %w", err)
+	var catalogue struct {
+		SectionItems []struct {
+			Data []struct {
+				Type    string `json:"type"`
+				Token   string `json:"token"`
+				Display struct {
+					TitleV1 struct {
+						Value string `json:"value"`
+					} `json:"title_v1"`
+				} `json:"display"`
+			} `json:"data"`
+		} `json:"section_items"`
+	}
+	if err := json.Unmarshal(data, &catalogue); err != nil {
+		return nil, fmt.Errorf("decode VA provider catalogue: %w", err)
 	}
 	channels := make([]vaTopupChannel, 0)
 	seen := make(map[string]bool)
-	add := func(account fundingAccount, code string) {
-		if account.IsAvailable && code != "" && !seen[code] {
-			seen[code] = true
-			channels = append(channels, vaTopupChannel{
-				Label: firstNonEmptyDemo(strings.TrimSpace(account.Display.Title), strings.ToUpper(code)),
-				Code:  code,
-			})
-		}
-	}
-	for _, group := range funding.VirtualAccounts {
-		for _, account := range group.Data {
-			add(account, strings.ToLower(strings.TrimSpace(firstNonEmptyDemo(account.Code, account.ID))))
-		}
-	}
-	for _, group := range funding.Methods {
-		for _, account := range group.Data {
-			code := strings.ToLower(strings.TrimSpace(account.Code))
-			switch code {
-			case "bca", "bri", "bca_blu":
-				add(account, code)
+	for _, section := range catalogue.SectionItems {
+		for _, provider := range section.Data {
+			code := strings.ToLower(strings.TrimSpace(provider.Token))
+			if code == "" || seen[code] {
+				continue
 			}
+			seen[code] = true
+			label := strings.TrimSpace(provider.Display.TitleV1.Value)
+			if label == "" {
+				label = firstNonEmptyDemo(strings.ReplaceAll(provider.Type, "_", " "), strings.ToUpper(code))
+			}
+			channels = append(channels, vaTopupChannel{Label: label, Code: code})
 		}
 	}
 	return channels, nil
 }
 
+func hasAvailableVATopupMethod(data json.RawMessage) (bool, error) {
+	var funding transferFundingData
+	if err := json.Unmarshal(data, &funding); err != nil {
+		return false, fmt.Errorf("decode VA funding methods: %w", err)
+	}
+	for _, group := range funding.VirtualAccounts {
+		for _, account := range group.Data {
+			if account.IsAvailable {
+				return true, nil
+			}
+		}
+	}
+	for _, group := range funding.Methods {
+		for _, method := range group.Data {
+			if strings.EqualFold(strings.TrimSpace(method.Code), "VIRTUAL_ACCOUNT") && method.IsAvailable {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 func (app *demoApp) fetchVATopupChannels(phoneNumber string, amount int64) ([]vaTopupChannel, error) {
-	app.ui.setHTTPEvent("Daftar channel VA top-up", "Memuat channel virtual account yang tersedia.")
-	response, err := app.customer.ListTopupFundingSources(phoneNumber, amount)
+	app.ui.setHTTPEvent("Memeriksa metode VA", "Memastikan virtual account tersedia untuk penerima dan nominal ini.")
+	funding, err := app.customer.ListTopupFundingSources(phoneNumber, amount)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := customerResponseRows(response)
+	rows, err := customerResponseRows(funding)
 	if err != nil {
 		return nil, err
 	}
 	app.ui.presentReview("Metode pembayaran top-up GoPay", "Field respons provider ditampilkan apa adanya", rows, "info")
-	if !response.Success {
-		return nil, errors.New("channel VA top-up tidak tersedia")
+	if !funding.Success {
+		return nil, errors.New("metode VA top-up tidak tersedia")
 	}
-	channels, err := parseVATopupChannels(response.Data)
+	available, err := hasAvailableVATopupMethod(funding.Data)
+	if err != nil {
+		return nil, err
+	}
+	if !available {
+		return nil, errors.New("virtual account tidak tersedia untuk penerima dan nominal ini")
+	}
+	app.ui.setHTTPEvent("Daftar bank VA top-up", "Memuat katalog bank virtual account GoPay.")
+	catalogue, err := app.customer.ListTopupChannels()
+	if err != nil {
+		return nil, err
+	}
+	if !catalogue.Success {
+		return nil, errors.New("katalog bank VA top-up tidak tersedia")
+	}
+	channels, err := parseVATopupChannels(catalogue.Data)
 	if err != nil {
 		return nil, err
 	}
 	if len(channels) == 0 {
-		return nil, errors.New("tidak ada channel bank VA yang tersedia untuk nominal ini")
+		return nil, errors.New("katalog tidak berisi channel bank VA")
 	}
+	channelRows := make([][2]string, 0, len(channels))
+	for _, channel := range channels {
+		channelRows = append(channelRows, [2]string{"Bank VA", channel.Label})
+	}
+	app.ui.presentReview("Bank VA tersedia", "Pilih channel untuk membuat VA top-up.", channelRows, "info")
 	return channels, nil
 }
 

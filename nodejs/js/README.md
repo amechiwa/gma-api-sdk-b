@@ -1549,15 +1549,20 @@ base URL). The SDK returns provider data intact.
 | `createTopup(options)` | Resolve the destination, check limits and fees, and submit a VA order. |
 | `getTopupOrderStatus(paymentId)` | Read status and instructions for a specific order. |
 
-Use the recipient and amount-specific funding response to pick an available VA
-bank code. The terminal example reads the bank options from the provider
-response. `createTopup` resolves the preferred `CUSTOMER_TOPUP` destination
-and checks the amount before submitting.
+Use the recipient and amount-specific funding response to confirm that
+`VIRTUAL_ACCOUNT` is available. Choose the bank from `listTopupChannels()`;
+each catalogue item's `token` is the bank code passed to `createTopup`. The
+other entries under `methods` (such as OneKlik and direct debit) are not VA
+banks. `createTopup` resolves the preferred `CUSTOMER_TOPUP` destination and
+checks the amount before submitting.
 
 ```js
 const funding = await customer.listTopupFundingSources(phoneNumber, amount);
 if (!funding.success) throw new Error("VA funding methods unavailable");
-// Display funding.data and let the user choose an available VA bank code.
+// Confirm an available methods[].data[] entry has code VIRTUAL_ACCOUNT.
+const channels = await customer.listTopupChannels();
+if (!channels.success) throw new Error("VA bank catalogue unavailable");
+// Choose from channels.data.section_items[].data[] and use the selected token.
 
 const created = await customer.createTopup({
   phoneNumber,
