@@ -5494,6 +5494,15 @@ func parseVATopupChannels(data json.RawMessage) ([]vaTopupChannel, error) {
 			add(account, strings.ToLower(strings.TrimSpace(firstNonEmptyDemo(account.Code, account.ID))))
 		}
 	}
+	for _, group := range funding.Methods {
+		for _, account := range group.Data {
+			code := strings.ToLower(strings.TrimSpace(account.Code))
+			switch code {
+			case "bca", "bri", "bca_blu":
+				add(account, code)
+			}
+		}
+	}
 	return channels, nil
 }
 

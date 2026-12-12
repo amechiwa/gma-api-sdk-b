@@ -3613,6 +3613,14 @@ function parseVATopupChannels(response) {
             choices.set(code, { code, label: account.display?.title?.trim() || code.toUpperCase() });
         }
     }
+    const banks = new Set(["bca", "bri", "bca_blu"]);
+    for (const group of response.data?.methods ?? []) {
+        for (const account of group.data ?? []) {
+            const code = (account.code || "").trim().toLowerCase();
+            if (!code || !account.is_available || !banks.has(code) || choices.has(code)) continue;
+            choices.set(code, { code, label: account.display?.title?.trim() || code.toUpperCase() });
+        }
+    }
     return [...choices.values()];
 }
 
