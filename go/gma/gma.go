@@ -3432,6 +3432,27 @@ func (s *GoPayCustomerService) GetTopupOrderStatus(paymentID string) (CustomerRe
 	return s.requestTopupCustomer(http.MethodGet, requestURL, "", "")
 }
 
+// WaitTopupOrderStatus retries the order-details lookup when the provider
+// briefly returns GoPay-14001 immediately after a successful VA creation.
+// It makes at most three requests, three seconds apart (six seconds total).
+func (s *GoPayCustomerService) WaitTopupOrderStatus(paymentID string) (CustomerResponse, error) {
+	var result CustomerResponse
+	for attempt := 1; attempt <= 3; attempt++ {
+		response, err := s.GetTopupOrderStatus(paymentID)
+		if err == nil {
+			return response, nil
+		}
+		result = response
+		var apiError *GMAAPIError
+		if !errors.As(err, &apiError) || apiError.Status != http.StatusNotFound ||
+			string(apiError.Code) != `"GoPay-14001"` || attempt == 3 {
+			return result, err
+		}
+		time.Sleep(3 * time.Second)
+	}
+	return result, errors.New("top-up order details did not become available")
+}
+
 func (s *GMAService) ValidateGoPaySavingsAccount(request ValidateGPTUAccountRequest) (GMARawResponse, error) {
 	var result GMARawResponse
 	if strings.TrimSpace(request.AccountNo) == "" {

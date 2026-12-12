@@ -5423,18 +5423,12 @@ func (app *demoApp) topupOrderByPaymentID() error {
 }
 
 func (app *demoApp) showTopupOrder(paymentID string) error {
-	for attempt := 1; ; attempt++ {
-		app.ui.setHTTPEvent("Detail order GoPay", fmt.Sprintf("Memeriksa status dan instruksi pembayaran (percobaan %d/3).", attempt))
-		order, err := app.customer.GetTopupOrderStatus(paymentID)
-		if err == nil {
-			return app.presentVATopupOrder(order, paymentID)
-		}
-		var apiError *sdk.GMAAPIError
-		if !errors.As(err, &apiError) || apiError.Status != http.StatusNotFound || attempt == 3 {
-			return err
-		}
-		time.Sleep(2 * time.Second)
+	app.ui.setHTTPEvent("Detail order GoPay", "Memeriksa detail order; GoPay-14001 dicoba ulang maksimal tiga kali dengan jeda tiga detik.")
+	order, err := app.customer.WaitTopupOrderStatus(paymentID)
+	if err != nil {
+		return err
 	}
+	return app.presentVATopupOrder(order, paymentID)
 }
 
 type vaTopupChannel struct {
@@ -5503,7 +5497,12 @@ func parseVATopupChannels(data json.RawMessage) ([]vaTopupChannel, error) {
 			if label == "" {
 				label = firstNonEmptyDemo(strings.ReplaceAll(provider.Type, "_", " "), strings.ToUpper(code))
 			}
-			channels = append(channels, vaTopupChannel{Label: label, Code: code})
+			channel := vaTopupChannel{Label: label, Code: code}
+			if code == "bca" {
+				channels = append([]vaTopupChannel{channel}, channels...)
+			} else {
+				channels = append(channels, channel)
+			}
 		}
 	}
 	return channels, nil
@@ -5532,6 +5531,22 @@ func hasAvailableVATopupMethod(data json.RawMessage) (bool, error) {
 }
 
 func (app *demoApp) fetchVATopupChannels(phoneNumber string, amount int64) ([]vaTopupChannel, error) {
+	app.ui.setHTTPEvent("Daftar bank VA top-up", "Memuat katalog bank virtual account GoPay.")
+	catalogue, err := app.customer.ListTopupChannels()
+	if err != nil {
+		return nil, err
+	}
+	if !catalogue.Success {
+		return nil, errors.New("katalog bank VA top-up tidak tersedia")
+	}
+	channels, err := parseVATopupChannels(catalogue.Data)
+	if err != nil {
+		return nil, err
+	}
+	if len(channels) == 0 {
+		return nil, errors.New("katalog tidak berisi channel bank VA")
+	}
+
 	app.ui.setHTTPEvent("Memeriksa metode VA", "Memastikan virtual account tersedia untuk penerima dan nominal ini.")
 	funding, err := app.customer.ListTopupFundingSources(phoneNumber, amount)
 	if err != nil {
@@ -5551,21 +5566,6 @@ func (app *demoApp) fetchVATopupChannels(phoneNumber string, amount int64) ([]va
 	}
 	if !available {
 		return nil, errors.New("virtual account tidak tersedia untuk penerima dan nominal ini")
-	}
-	app.ui.setHTTPEvent("Daftar bank VA top-up", "Memuat katalog bank virtual account GoPay.")
-	catalogue, err := app.customer.ListTopupChannels()
-	if err != nil {
-		return nil, err
-	}
-	if !catalogue.Success {
-		return nil, errors.New("katalog bank VA top-up tidak tersedia")
-	}
-	channels, err := parseVATopupChannels(catalogue.Data)
-	if err != nil {
-		return nil, err
-	}
-	if len(channels) == 0 {
-		return nil, errors.New("katalog tidak berisi channel bank VA")
 	}
 	channelRows := make([][2]string, 0, len(channels))
 	for _, channel := range channels {
@@ -5623,7 +5623,7 @@ func (app *demoApp) topupVirtualAccount() error {
 		return nil
 	}
 
-	amount, err := app.askAmount("Nominal top-up")
+	amount, err := app.askAmount("Nominal top-up · uji 2xx Rp10.000", 10000)
 	if err != nil {
 		return err
 	}
@@ -5671,8 +5671,7 @@ func (app *demoApp) topupVirtualAccount() error {
 		return errors.New("provider tidak menerima pembuatan VA top-up")
 	}
 	var createdData struct {
-		PaymentID *string         `json:"payment_id"`
-		VANumber  json.RawMessage `json:"va_number"`
+		PaymentID *string `json:"payment_id"`
 	}
 	if err := json.Unmarshal(created.Data, &createdData); err != nil {
 		return err
@@ -5680,10 +5679,10 @@ func (app *demoApp) topupVirtualAccount() error {
 	if createdData.PaymentID == nil || strings.TrimSpace(*createdData.PaymentID) == "" {
 		return errors.New("respons pembuatan VA tidak berisi payment_id")
 	}
-	if strings.TrimSpace(rawScalarText(createdData.VANumber)) != "" {
-		return nil
+	if err := app.showTopupOrder(*createdData.PaymentID); err != nil {
+		return fmt.Errorf("VA top-up berhasil dibuat, tetapi detail order belum tersedia: %w", err)
 	}
-	return app.showTopupOrder(*createdData.PaymentID)
+	return nil
 }
 
 func (app *demoApp) savedRecipientTransferMenu() error {

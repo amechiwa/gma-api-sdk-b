@@ -37,6 +37,14 @@ uses the separate Customer Web identity service.
 | Create VA order | `POST /v1/transfers` | `payment_id` and, when returned, `va_number` and `va_expire_at`. |
 | Read order | `GET /v2/users/order-history/<payment-id>/details?country_code=ID` | Live status and payment instructions. |
 
+The live create path was confirmed with a BCA VA for IDR 10,000. Immediately
+after creation, order details returned `404 GoPay-14001`; the same lookup
+returned `200` three seconds later. `WaitTopupOrderStatus` (Go) and
+`waitTopupOrderStatus` (JavaScript/TypeScript) retry that exact temporary
+response at three-second intervals, up to three requests over six seconds.
+Other 404 responses are returned without retrying. A successful create remains
+successful if the detail lookup is still unavailable.
+
 The destination lookup uses the local phone number, `BENEFICIARY_PHONE_NO`, and
 provider `gopay`. Funding uses `CUSTOMER_TOPUP`, the preferred destination's
 account ID and company code, and the requested amount in IDR. The funding

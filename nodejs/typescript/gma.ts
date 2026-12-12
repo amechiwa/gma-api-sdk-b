@@ -4024,8 +4024,7 @@ export class GopayClient {
       idempotencyKey = "",
     ): Promise<CustomerRawResponse> => {
       const identityParts = this.tokens.gopayCustomer.identityToken.split(".");
-      if (this.tokens.gopayCustomer.accessToken && url.pathname !== "/v1/users/p2p-profile" &&
-          identityParts.length === 3) {
+      if (this.tokens.gopayCustomer.accessToken && identityParts.length === 3) {
         let expiresAt: unknown;
         try {
           const claims = JSON.parse(Buffer.from(identityParts[1], "base64url").toString("utf8"));
@@ -4316,6 +4315,22 @@ export class GopayClient {
       return requestTopup("GET", url);
     };
 
+    const waitTopupOrderStatus = async (
+      paymentId: string,
+    ): Promise<CustomerRawResponse> => {
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          return await getTopupOrderStatus(paymentId);
+        } catch (error) {
+          const failure = error as Partial<GMAAPIError> | null;
+          if (failure?.status !== 404 || failure?.code !== "GoPay-14001" || attempt === 3)
+            throw error;
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+        }
+      }
+      throw new Error("top-up order details did not become available");
+    };
+
     const useCredentials = (tokens: GopayCustomerTokenUpdate): void => {
       const previousAccessToken = this.tokens.gopayCustomer.accessToken;
       const previousRefreshToken = this.tokens.gopayCustomer.refreshToken;
@@ -4382,6 +4397,7 @@ export class GopayClient {
       getTopupFee,
       createTopup,
       getTopupOrderStatus,
+      waitTopupOrderStatus,
       useCredentials,
     };
   }
@@ -5539,6 +5555,11 @@ export interface GopayCustomerService {
    * Reads the complete order details and payment instructions for paymentId.
    */
   getTopupOrderStatus(paymentId: string): Promise<CustomerRawResponse>;
+  /**
+   * Retries a transient 404 GoPay-14001 response up to three times, three
+   * seconds apart, for orders whose details are briefly delayed after create.
+   */
+  waitTopupOrderStatus(paymentId: string): Promise<CustomerRawResponse>;
   /**
    * Replaces the in-memory GoPay Customer Web access and refresh tokens after
    * loading a saved session. Omit identityToken to preserve its current value.

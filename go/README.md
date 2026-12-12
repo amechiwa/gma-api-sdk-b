@@ -1317,23 +1317,28 @@ base URL). The SDK returns provider data intact.
 | `GetTopupFee(options)` | Read the fee for the destination, channel, and amount. |
 | `CreateTopup(options)` | Resolve the destination, check limits and fees, and submit a VA order. |
 | `GetTopupOrderStatus(paymentID)` | Read status and instructions for a specific order. |
+| `WaitTopupOrderStatus(paymentID)` | Retry transient `404 GoPay-14001` detail responses up to three times, three seconds apart. |
 
-Use the recipient and amount-specific funding response to confirm that
-`VIRTUAL_ACCOUNT` is available. Choose the bank from `ListTopupChannels()`;
+Before each top-up request, the client renews a readable expired Customer Web
+identity JWT using the GoPay Merchant App access token. Use the recipient and
+amount-specific funding response to confirm that `VIRTUAL_ACCOUNT` is
+available. Choose the bank from `ListTopupChannels()`;
 each catalogue item's `token` is the bank code passed to `CreateTopup`. The
 other entries under `methods` (such as OneKlik and direct debit) are not VA
 banks. `CreateTopup` resolves the preferred `CUSTOMER_TOPUP` destination and
 checks the amount before submitting.
 
 ```go
-funding, err := customer.ListTopupFundingSources(phoneNumber, amount)
-if err != nil { return err }
-if !funding.Success { return fmt.Errorf("VA funding methods unavailable") }
-// Confirm an available methods[].data[] entry has code VIRTUAL_ACCOUNT.
+amount := int64(10_000) // Verified successful BCA example amount.
+selectedBankCode := "bca"
 channels, err := customer.ListTopupChannels()
 if err != nil { return err }
 if !channels.Success { return fmt.Errorf("VA bank catalogue unavailable") }
 // Choose from channels.Data.section_items[].data[] and use the selected token.
+funding, err := customer.ListTopupFundingSources(phoneNumber, amount)
+if err != nil { return err }
+if !funding.Success { return fmt.Errorf("VA funding methods unavailable") }
+// Confirm an available methods[].data[] entry has code VIRTUAL_ACCOUNT.
 
 created, err := customer.CreateTopup(gma.TopupOptions{
     PhoneNumber: phoneNumber,
@@ -1349,14 +1354,19 @@ var order struct {
 }
 if err := json.Unmarshal(created.Data, &order); err != nil { return err }
 if order.PaymentID == "" { return fmt.Errorf("create response omitted payment_id") }
-// Display created.Data. When order.VANumber is present it includes the payment
-// instructions. GetTopupOrderStatus(order.PaymentID) reads the live status.
+// Display created.Data. The live example then uses
+// WaitTopupOrderStatus(order.PaymentID) to handle eventual detail availability.
 ```
+
+The verified successful create used `Amount: 10_000` and `BankCode: "bca"`.
+The interactive example defaults to Rp10.000 and puts BCA first in the VA
+picker; the user can still choose a different amount or bank.
 
 Keep a stable idempotency key when reconciling an uncertain create. The SDK
 generates one when omitted. Creation responses may contain `va_number` and
-`va_expire_at`. The example opens detail by `payment_id`, including when the
-create response omits the VA number. See the [VA top-up contract](../api/va-topup.md).
+`va_expire_at`. The example opens detail by `payment_id` after every successful
+create. Detail lookup retries only the provider's transient `GoPay-14001`
+response. See the [VA top-up contract](../api/va-topup.md).
 
 ---
 
@@ -1656,6 +1666,7 @@ Unlike the TypeScript interface, `GMAAPIError` in Go is a **concrete struct impl
 | `FindGoPayRecipient` | Nonblank phone; 8–15 digits after filtering punctuation. |
 | `CreateTopup` | Positive whole-IDR safe integer and nonblank virtual-account channel token; service amount limits also apply. |
 | `GetTopupOrderStatus` | Nonblank payment ID. |
+| `WaitTopupOrderStatus` | Nonblank payment ID; retries only `404 GoPay-14001`, up to three requests across six seconds. |
 | `StartSignIn`, `SignIn` | Nonblank email; `SignIn` additionally requires a nonblank password. |
 | `RefreshMerchantSession`, GoBiz `RefreshSession` | Existing service-specific refresh token is required. |
 | `RefreshWalletSession` | The request struct declares the fields; the implementation does not locally validate every nonempty value. |
@@ -1732,6 +1743,7 @@ The library exposes **52 service operations**: 23 for Merchant App, 24 for Custo
 | `GetTopupFee` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
 | `CreateTopup` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
 | `GetTopupOrderStatus` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
+| `WaitTopupOrderStatus` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
 
 ### `client.GobizWeb()` — 5 operations
 

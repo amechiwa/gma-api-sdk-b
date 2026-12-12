@@ -1548,21 +1548,26 @@ base URL). The SDK returns provider data intact.
 | `getTopupFee(options)` | Read the fee for the destination, channel, and amount. |
 | `createTopup(options)` | Resolve the destination, check limits and fees, and submit a VA order. |
 | `getTopupOrderStatus(paymentId)` | Read status and instructions for a specific order. |
+| `waitTopupOrderStatus(paymentId)` | Retry transient `404 GoPay-14001` detail responses up to three times, three seconds apart. |
 
-Use the recipient and amount-specific funding response to confirm that
-`VIRTUAL_ACCOUNT` is available. Choose the bank from `listTopupChannels()`;
+Before each top-up request, the client renews a readable expired Customer Web
+identity JWT using the GoPay Merchant App access token. Use the recipient and
+amount-specific funding response to confirm that `VIRTUAL_ACCOUNT` is
+available. Choose the bank from `listTopupChannels()`;
 each catalogue item's `token` is the bank code passed to `createTopup`. The
 other entries under `methods` (such as OneKlik and direct debit) are not VA
 banks. `createTopup` resolves the preferred `CUSTOMER_TOPUP` destination and
 checks the amount before submitting.
 
 ```js
-const funding = await customer.listTopupFundingSources(phoneNumber, amount);
-if (!funding.success) throw new Error("VA funding methods unavailable");
-// Confirm an available methods[].data[] entry has code VIRTUAL_ACCOUNT.
+const amount = 10_000; // Verified successful BCA example amount.
+const selectedBankCode = "bca";
 const channels = await customer.listTopupChannels();
 if (!channels.success) throw new Error("VA bank catalogue unavailable");
 // Choose from channels.data.section_items[].data[] and use the selected token.
+const funding = await customer.listTopupFundingSources(phoneNumber, amount);
+if (!funding.success) throw new Error("VA funding methods unavailable");
+// Confirm an available methods[].data[] entry has code VIRTUAL_ACCOUNT.
 
 const created = await customer.createTopup({
   phoneNumber,
@@ -1570,14 +1575,19 @@ const created = await customer.createTopup({
   bankCode: selectedBankCode,
 });
 if (!created.success) throw new Error("VA order was not accepted");
-// Display created.data. When va_number is present it includes the payment
-// instructions. getTopupOrderStatus(paymentId) reads the live status.
+// Display created.data, then waitTopupOrderStatus(paymentId) reads order
+// details and retries a short-lived GoPay-14001 response.
 ```
+
+The verified successful create used `amount: 10_000` and `bankCode: "bca"`.
+The interactive example defaults to Rp10.000 and puts BCA first in the VA
+picker; the user can still choose a different amount or bank.
 
 Keep a stable idempotency key when reconciling an uncertain create. The SDK
 generates one when omitted. Creation responses may contain `va_number` and
-`va_expire_at`. The example opens detail by `payment_id`, including when the
-create response omits the VA number. See the [VA top-up contract](../../api/va-topup.md).
+`va_expire_at`. The example opens detail by `payment_id` after every successful
+create. Detail lookup retries only the provider's transient `GoPay-14001`
+response. See the [VA top-up contract](../../api/va-topup.md).
 
 ---
 
@@ -1974,6 +1984,7 @@ individually in [Choose a service group](#choose-a-service-group).
 | `getTopupFee` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
 | `createTopup` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
 | `getTopupOrderStatus` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
+| `waitTopupOrderStatus` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
 
 ### `client.GobizWeb()` — 5 operations
 

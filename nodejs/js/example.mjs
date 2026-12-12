@@ -3618,7 +3618,7 @@ function parseVATopupChannels(response) {
             choices.set(code, { code, label });
         }
     }
-    return [...choices.values()];
+    return [...choices.values()].sort((left, right) => left.code === "bca" ? -1 : right.code === "bca" ? 1 : 0);
 }
 function hasAvailableVATopupMethod(response) {
     const hasListedVA = (response.data?.virtual_accounts ?? []).some((group) => (group.data ?? [])
@@ -3688,7 +3688,20 @@ async function topupViaVirtualAccount() {
     if (!(await askYesNo(`Lanjutkan top-up ke ${recipientName} (${recipientPhone})?`)))
         return;
 
-    const amount = await askNumber("Nominal top-up IDR");
+    const amount = await askNumber("Nominal top-up IDR · uji 2xx Rp10.000", 10000);
+    const catalogue = await httpEvent({
+        title: "Daftar bank VA top-up",
+        method: "GET",
+        baseUrl: bases.customerWeb,
+        path: "/v1/customer/payment-options/va-providers",
+        details: "Memuat katalog bank virtual account GoPay.",
+        call: () => customer.listTopupChannels(),
+        present: (response) => parseVATopupChannels(response).map((item) => item.label).join("\n"),
+    });
+    if (!catalogue.success) throw new Error("Katalog bank VA top-up tidak tersedia.");
+    const channels = parseVATopupChannels(catalogue);
+    if (!channels.length)
+        throw new Error("Katalog tidak berisi channel bank VA.");
     const funding = await httpEvent({
         title: "Memeriksa metode VA",
         method: "GET",
@@ -3703,19 +3716,6 @@ async function topupViaVirtualAccount() {
     if (!funding.success) throw new Error("Metode VA top-up tidak tersedia.");
     if (!hasAvailableVATopupMethod(funding))
         throw new Error("Virtual account tidak tersedia untuk penerima dan nominal ini.");
-    const catalogue = await httpEvent({
-        title: "Daftar bank VA top-up",
-        method: "GET",
-        baseUrl: bases.customerWeb,
-        path: "/v1/customer/payment-options/va-providers",
-        details: "Memuat katalog bank virtual account GoPay.",
-        call: () => customer.listTopupChannels(),
-        present: (response) => parseVATopupChannels(response).map((item) => item.label).join("\n"),
-    });
-    if (!catalogue.success) throw new Error("Katalog bank VA top-up tidak tersedia.");
-    const channels = parseVATopupChannels(catalogue);
-    if (!channels.length)
-        throw new Error("Katalog tidak berisi channel bank VA.");
     review("Bank VA tersedia", "Pilih channel untuk membuat VA top-up.", channels.map((item) => ["Bank VA", item.label]), "info");
     const channel = await chooseFrom("Pilih channel VA:", channels, (item) => item.label);
     review("Periksa top-up VA", "Pesanan VA dibuat setelah konfirmasi", [
@@ -3745,31 +3745,24 @@ async function topupViaVirtualAccount() {
     if (typeof paymentId !== "string" || !paymentId.trim()) {
         throw new Error("Respons pembuatan VA tidak berisi payment_id.");
     }
-    const vaNumber = createdData.va_number;
-    if ((typeof vaNumber === "string" && vaNumber.trim()) || typeof vaNumber === "number") return;
-    await showTopupOrder(paymentId.trim());
+    try {
+        await showTopupOrder(paymentId.trim());
+    } catch (error) {
+        throw new Error(`VA top-up berhasil dibuat, tetapi detail order belum tersedia: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    }
 }
 
 async function showTopupOrder(paymentId) {
-    for (let attempt = 1; ; attempt++) {
-        try {
-            const order = await httpEvent({
-                title: "Detail order GoPay",
-                method: "GET",
-                baseUrl: bases.customerWeb,
-                path: `/v2/users/order-history/${encodeURIComponent(paymentId)}/details?country_code=ID`,
-                details: `Memeriksa status dan instruksi pembayaran (percobaan ${attempt}/3).`,
-                call: () => customer.getTopupOrderStatus(paymentId),
-                present: (response) => response.success ? "Detail order diterima." : "Detail order belum tersedia.",
-            });
-            presentVATopupOrder(order, paymentId);
-            return;
-        } catch (error) {
-            const failure = error;
-            if (attempt === 3 || failure?.status !== 404) throw error;
-            await new Promise((resolve) => setTimeout(resolve, 2000));
-        }
-    }
+    const order = await httpEvent({
+        title: "Detail order GoPay",
+        method: "GET",
+        baseUrl: bases.customerWeb,
+        path: `/v2/users/order-history/${encodeURIComponent(paymentId)}/details?country_code=ID`,
+        details: "Memeriksa detail order; GoPay-14001 dicoba ulang maksimal tiga kali dengan jeda tiga detik.",
+        call: () => customer.waitTopupOrderStatus(paymentId),
+        present: (response) => response.success ? "Detail order diterima." : "Detail order belum tersedia.",
+    });
+    presentVATopupOrder(order, paymentId);
 }
 async function showBankList() {
     await ensureCustomerWallet();
