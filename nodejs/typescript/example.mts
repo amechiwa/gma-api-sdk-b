@@ -25,13 +25,6 @@ interface MenuItem {
 interface TopupChannelChoice {
   label: string;
   code: string;
-  help: string;
-}
-
-interface TopupOrderChoice {
-  paymentId?: string;
-  label: string;
-  rows: [string, string][];
 }
 
 interface HttpEvent<Response> {
@@ -2578,8 +2571,15 @@ try {
   session = freshSession();
 }
 
+const customerRefresh = {
+  clientId: process.env.GOPAY_CUSTOMER_CLIENT_ID || authClientId,
+  clientSecret: process.env.GOPAY_CUSTOMER_CLIENT_SECRET || authClientSecret,
+  externalUserToken: process.env.GOPAY_CUSTOMER_EXTERNAL_USER_TOKEN || "",
+  recreateFromMerchant: true,
+};
 const client = new Gma.GopayClient({
   tokens: session.tokens,
+  gopayCustomerRefresh: customerRefresh,
   outletId: session.outletId,
   sessionId: session.sessionId,
   uniqueId: session.uniqueId,
@@ -2670,7 +2670,11 @@ async function httpEvent<Response>(
     const apiError = error as Gma.GMAAPIError;
     const expected = exchange ? event.explainFailure?.(apiError) : undefined;
     card.state = expected ? "warn" : "err";
-    card.body = expected || String(error);
+    card.body = expected || [
+      String(error),
+      apiError?.code === undefined ? "" : `Kode layanan: ${apiError.code}`,
+      apiError?.requestId ? `ID permintaan: ${apiError.requestId}` : "",
+     ].filter(Boolean).join("\n");
     activeHttp = undefined;
     markShown(error);
     throw error;
@@ -3134,9 +3138,9 @@ async function connectCustomerWallet(): Promise<void> {
       "Menyiapkan Wallet dari akun merchant yang sudah terhubung. Nilai akses disembunyikan.",
     call: () =>
       customer.refreshWalletSession({
-        client_id: authClientId,
-        client_secret: authClientSecret,
-        ext_user_token: "",
+        client_id: customerRefresh.clientId,
+        client_secret: customerRefresh.clientSecret,
+        ext_user_token: customerRefresh.externalUserToken,
         grant_type: "refresh_token",
         token: client.tokens.gma.refreshToken,
       }),
@@ -3155,7 +3159,7 @@ async function connectCustomerWallet(): Promise<void> {
 async function ensureCustomerWallet(): Promise<void> {
   if (hasCustomerSession()) return;
   note("Menyiapkan akses GoPay Wallet… sebentar yaw ✧", "warn");
-  await connectCustomerWallet();
+  await refreshCustomerWallet();
 }
 
 async function connectGobizAccount(): Promise<void> {
@@ -4257,80 +4261,22 @@ function providerResponseRows(
   return rows;
 }
 
-function parseVATopupChannels(
-  response: Gma.CustomerRawResponse,
-): TopupChannelChoice[] {
-  const channels: TopupChannelChoice[] = [];
-  const visit = (divs: unknown): void => {
-    if (divs === undefined) return;
-    if (!Array.isArray(divs))
-      throw new Error("Provider mengirim landing divs yang tidak sesuai.");
-    for (const value of divs) {
-      const div = topupRecord(value);
-      const content = topupRecord(div.content);
-      if (div.view_id === "virtual-accounts") {
-        if (!Array.isArray(content.tiles))
-          throw new Error("Provider mengirim virtual-accounts tanpa tiles.");
-        for (const value of content.tiles) {
-          const tile = topupRecord(value);
-          if (typeof tile.is_available !== "boolean")
-            throw new Error("Provider mengirim tile tanpa is_available boolean.");
-          if (!tile.is_available) continue;
-          const action = topupRecord(tile.cta);
-          if (topupText(action.type, "cta.type") !== "DEEPLINK")
-            throw new Error("Provider mengirim aksi VA yang bukan DEEPLINK.");
-          const target = new URL(topupText(action.value, "cta.value"));
-          const query = target.searchParams;
-          const code = query.get("selected_id");
-          const methodCode = query.get("selected_method_code");
-          const label = topupText(topupRecord(tile.title).text, "title.text");
-          if (
-            target.protocol !== "gopay:" ||
-            target.hostname !== "unified-transfers" ||
-            target.pathname !== "/enteramount" ||
-            methodCode !== "VIRTUAL_ACCOUNT" ||
-            code === null ||
-            !code.trim() ||
-            !label.trim()
-          ) throw new Error("Provider mengirim deeplink VA yang tidak sesuai kontrak.");
-          const help = tile.subtitle === undefined
-            ? ""
-            : topupText(topupRecord(tile.subtitle).text, "subtitle.text");
-          channels.push({ label, code, help });
-        }
+function parseVATopupChannels(response: Gma.CustomerResponse<Gma.TransferAccountsData>): TopupChannelChoice[] {
+  const choices = new Map<string, TopupChannelChoice>();
+  const banks = new Set(["bca", "bri", "bca_blu"]);
+  for (const [groups, bankMethods] of [
+    [response.data?.virtual_accounts, false],
+    [response.data?.methods, true],
+  ] as const) {
+    for (const group of groups ?? []) {
+      for (const account of group.data ?? []) {
+        const code = (account.code || (bankMethods ? "" : account.id) || "").trim().toLowerCase();
+        if (!code || !account.is_available || (bankMethods && !banks.has(code)) || choices.has(code)) continue;
+        choices.set(code, { code, label: account.display?.title?.trim() || code.toUpperCase() });
       }
-      visit(content.divs);
     }
-  };
-  const landing = topupRecord(response.data);
-  if (!Array.isArray(landing.divs))
-    throw new Error("Provider mengirim landing tanpa divs.");
-  visit(landing.divs);
-  return channels;
-}
-
-function parseVATopupHistory(
-  response: Gma.CustomerRawResponse,
-): TopupOrderChoice[] {
-  const data = topupRecord(response.data);
-  if (!Array.isArray(data.in_progress) || !Array.isArray(data.completed))
-    throw new Error("Provider mengirim bentuk riwayat order yang tidak sesuai.");
-  const items: unknown[] = [...data.in_progress];
-  for (const groupValue of data.completed) {
-    const group = topupRecord(groupValue);
-    if (!Array.isArray(group.items))
-      throw new Error("Provider mengirim grup riwayat tanpa items.");
-    items.push(...group.items);
   }
-  return items.flatMap((itemValue): TopupOrderChoice[] => {
-    const item = topupRecord(itemValue);
-    const paymentId = item.payment_id;
-    if (paymentId !== undefined && typeof paymentId !== "string")
-      throw new Error("Provider mengirim payment_id riwayat yang bukan string.");
-    const rows = providerResponseRows(item, "order");
-    const label = rows.map(([key, value]) => `${key}: ${value}`).join(" · ");
-    return [{ paymentId, label, rows }];
-  });
+  return [...choices.values()];
 }
 
 interface TopupOrderDisplay {
@@ -4406,31 +4352,23 @@ async function topupViaVirtualAccount(): Promise<void> {
   ], "info");
   if (!await askYesNo(`Lanjutkan top-up ke ${recipientName} (${recipientPhone})?`)) return;
 
-  let channels: TopupChannelChoice[] = [];
-  let landingResponse: Gma.CustomerRawResponse | undefined;
-  await httpEvent({
+  const amount = await askNumber("Nominal top-up IDR");
+  const funding = await httpEvent({
     title: "Daftar channel VA top-up",
     method: "GET",
-    baseUrl: bases.customerIdentity,
-    path: "/v2/transfers/landing-page?type=topup",
-    details: "Memuat channel virtual account yang tersedia.",
-    call: () => customer.listTopupChannels(),
-    present: (response) => {
-      landingResponse = response;
-      return providerResponseRows(response)
-        .map(([key, value]) => `${key}: ${value}`).join("\n");
-    },
+    baseUrl: bases.customerWeb,
+    path: "/v1/transfers/accounts",
+    details: "Memuat metode pembayaran untuk penerima dan nominal top-up.",
+    call: () => customer.listTopupFundingSources(recipientPhone, amount),
+    present: (response) => providerResponseRows(response)
+      .map(([key, value]) => `${key}: ${value}`).join("\n"),
   });
-  review("Landing top-up GoPay", "Field respons provider ditampilkan apa adanya", providerResponseRows(landingResponse), "info");
-  if (!landingResponse?.success)
-    throw new Error("Landing VA top-up tidak tersedia.");
-  channels = parseVATopupChannels(landingResponse);
+  review("Metode pembayaran top-up GoPay", "Field respons provider ditampilkan apa adanya", providerResponseRows(funding), "info");
+  if (!funding.success) throw new Error("Channel VA top-up tidak tersedia.");
+  const channels = parseVATopupChannels(funding);
   if (!channels.length)
-    throw new Error("Respons landing tidak berisi channel VA yang bisa dipilih.");
-  const channel = await chooseFrom("Pilih channel VA:", channels, (item) =>
-    [item.label, item.help].filter(Boolean).join(" · "),
-  );
-  const amount = await askNumber("Nominal top-up IDR");
+    throw new Error("Tidak ada channel bank VA yang tersedia untuk nominal ini.");
+  const channel = await chooseFrom("Pilih channel VA:", channels, (item) => item.label);
   review("Periksa top-up VA", "Pesanan VA dibuat setelah konfirmasi", [
     ["Nomor GoPay", recipientPhone],
     ["Nama penerima", recipientName],
@@ -4442,10 +4380,10 @@ async function topupViaVirtualAccount(): Promise<void> {
   const created = await httpEvent({
     title: "Membuat VA top-up",
     method: "POST",
-    baseUrl: bases.customerIdentity,
+    baseUrl: bases.customerWeb,
     path: "/v1/transfers",
     details: `${formatIdr(amount)} melalui ${channel.label} untuk ${recipientPhone}. SDK memeriksa batas nominal dan biaya sebelum membuat order.`,
-    call: () => customer.createTopup({ phoneNumber, amount, bankCode: channel.code }),
+    call: () => customer.createTopup({ phoneNumber: recipientPhone, amount, bankCode: channel.code }),
     present: (response) => providerResponseRows(response)
       .map(([key, value]) => `${key}: ${value}`).join("\n"),
   });
@@ -4457,32 +4395,31 @@ async function topupViaVirtualAccount(): Promise<void> {
   if (typeof paymentId !== "string" || !paymentId.trim())
     throw new Error("Respons pembuatan VA tidak berisi payment_id string.");
 
-  let order: Gma.CustomerRawResponse | undefined;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const vaNumber = createdData.va_number;
+  if ((typeof vaNumber === "string" && vaNumber.trim()) || typeof vaNumber === "number") return;
+  await showTopupOrder(paymentId.trim());
+}
+
+async function showTopupOrder(paymentId: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
     try {
-      order = await httpEvent({
-        title: "Instruksi pembayaran VA",
+      const order = await httpEvent({
+        title: "Detail order GoPay",
         method: "GET",
-        baseUrl: bases.customerIdentity,
+        baseUrl: bases.customerWeb,
         path: `/v2/users/order-history/${encodeURIComponent(paymentId)}/details?country_code=ID`,
-        details: `Memuat detail untuk payment_id ${paymentId} (percobaan ${attempt + 1}/3).`,
+        details: `Memeriksa status dan instruksi pembayaran (percobaan ${attempt}/3).`,
         call: () => customer.getTopupOrderStatus(paymentId),
-        present: (response) => {
-          return response.success
-            ? "Detail order diterima; status dan instruksi ditampilkan di ringkasan."
-            : "Detail order belum tersedia.";
-        },
+        present: (response) => response.success ? "Detail order diterima." : "Detail order belum tersedia.",
       });
-      break;
+      presentVATopupOrder(order, paymentId);
+      return;
     } catch (error) {
-      const apiError = error as Partial<Gma.GMAAPIError>;
-      if (attempt === 2 || apiError.status !== 404) throw error;
+      const failure = error as Partial<Gma.GMAAPIError> | null;
+      if (attempt === 3 || failure?.status !== 404) throw error;
       await new Promise((resolve) => setTimeout(resolve, 2000));
     }
   }
-  if (order === undefined)
-    throw new Error("Respons detail order VA tidak diterima.");
-  presentVATopupOrder(order, paymentId);
 }
 
 async function transferMenu(): Promise<void> {
@@ -4493,9 +4430,9 @@ async function transferMenu(): Promise<void> {
       run: topupViaVirtualAccount,
     },
     {
-      title: "Riwayat order GoPay",
-      description: "Pilih order untuk melihat status dan instruksi pembayarannya.",
-      run: topupOrderHistory,
+      title: "Detail order VA",
+      description: "Cek status dan instruksi pembayaran dengan payment_id.",
+      run: topupOrderByPaymentId,
     },
     {
       title: "Transfer ke e-wallet",
@@ -4515,49 +4452,12 @@ async function transferMenu(): Promise<void> {
   ]);
 }
 
-async function topupOrderHistory(): Promise<void> {
+async function topupOrderByPaymentId(): Promise<void> {
   await ensureCustomerWallet();
-  const historyResponse = await httpEvent({
-    title: "Riwayat order GoPay",
-    method: "GET",
-    baseUrl: bases.customerIdentity,
-    path: "/v2/users/order-history?country_code=ID&limit=20",
-    details: "Memuat hingga 20 order terbaru.",
-    call: () => customer.getTopupOrderHistory(),
-    present: (response) =>
-      response.success
-        ? "Riwayat order tersedia."
-        : "Riwayat order tidak tersedia.",
-  });
-  review("Riwayat order GoPay", "Respons provider lengkap", providerResponseRows(historyResponse), "info");
-  if (!historyResponse.success)
-    throw new Error("Riwayat order GoPay tidak tersedia.");
-  const choices = parseVATopupHistory(historyResponse);
-  if (!choices.length) {
-    note("Tidak ada order di dalam respons provider.", "plain");
-    return;
-  }
-  const selected = await chooseFrom("Pilih order GoPay:", choices, (item) => item.label);
-  review("Order dari riwayat GoPay", "Field respons provider ditampilkan apa adanya", selected.rows, "info");
-  const selectedPaymentId = selected.paymentId;
-  if (typeof selectedPaymentId !== "string" || !selectedPaymentId.trim()) {
-    review("Riwayat order GoPay", "Provider tidak mengirim payment_id untuk membuka detail", selected.rows, "info");
-    return;
-  }
-  const order = await httpEvent({
-    title: "Detail order GoPay",
-    method: "GET",
-    baseUrl: bases.customerIdentity,
-    path: `/v2/users/order-history/${encodeURIComponent(selectedPaymentId)}/details?country_code=ID`,
-    details: `Memeriksa status order ${selectedPaymentId}.`,
-    call: () => customer.getTopupOrderStatus(selectedPaymentId),
-    present: (response) => response.success
-      ? "Detail order diterima; status dan instruksi ditampilkan di ringkasan."
-      : "Detail order tidak tersedia.",
-  });
-  presentVATopupOrder(order, selectedPaymentId);
+  const paymentId = (await ask("Payment ID order VA")).trim();
+  if (!paymentId) throw new Error("Payment ID wajib diisi.");
+  await showTopupOrder(paymentId);
 }
-
 async function showBankList(): Promise<Gma.BeneficiaryBanksData> {
   await ensureCustomerWallet();
 
@@ -4718,34 +4618,42 @@ async function checkGptuRecipient(): Promise<void> {
 }
 
 async function refreshCustomerWallet(): Promise<void> {
-  if (!client.tokens.gopayCustomer.refreshToken) {
+  const token = client.tokens.gopayCustomer.refreshToken;
+  if (!token) {
     await connectCustomerWallet();
     return;
   }
-
-  await ensureMerchantAccount();
-  const refreshed = await httpEvent({
-    title: "Memperbarui GoPay Wallet",
-    method: "POST",
-    baseUrl: bases.customerRefresh,
-    path: "/goto-auth/token",
-    details: "Memperbarui koneksi GoPay Wallet yang tersimpan.",
-    call: () =>
-      customer.refreshWalletSession({
-        client_id: authClientId,
-        client_secret: authClientSecret,
-        ext_user_token: "",
+  try {
+    const refreshed = await httpEvent({
+      title: "Memperbarui GoPay Wallet",
+      method: "POST",
+      baseUrl: bases.customerRefresh,
+      path: "/goto-auth/token",
+      details: "Memperbarui koneksi GoPay Wallet yang tersimpan.",
+      call: () => customer.refreshWalletSession({
+        client_id: customerRefresh.clientId,
+        client_secret: customerRefresh.clientSecret,
+        ext_user_token: customerRefresh.externalUserToken,
         grant_type: "refresh_token",
-        token: client.tokens.gopayCustomer.refreshToken,
+        token,
       }),
-    present: () =>
-      "GoPay Wallet berhasil diperbarui ♡\nNilai akses disimpan dengan aman.",
-  });
-  if (refreshed.data.device_token) {
-    session.deviceToken = refreshed.data.device_token;
-    session.webDeviceToken = refreshed.data.device_token;
+      present: () => "GoPay Wallet berhasil diperbarui.\nNilai akses disimpan dengan aman.",
+    });
+    if (refreshed.data.device_token) {
+      session.deviceToken = refreshed.data.device_token;
+      session.webDeviceToken = refreshed.data.device_token;
+    }
+    await saveSession();
+  } catch (error) {
+    const failure = error as Partial<Gma.GMAAPIError> | null;
+    const merchantToken = client.tokens.gma.refreshToken;
+    if (merchantToken && merchantToken !== token && failure?.service === "customer-auth" &&
+        (failure.status === 400 || failure.status === 401)) {
+      await connectCustomerWallet();
+      return;
+    }
+    throw error;
   }
-  await saveSession();
 }
 
 async function refreshMerchantAccount(): Promise<void> {

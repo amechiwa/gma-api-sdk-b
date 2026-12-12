@@ -769,7 +769,7 @@ The token must be nonblank and must come from the applicable registration flow. 
 ---
 ## 6. GoPay Customer Web: account information and recipients
 
-Use `customer := client.GopayCustomer()`. Balance, earnings, recipient, and transfer operations require `client.Tokens.GoPayCustomer.AccessToken`. The library rejects these calls before submission if no Customer Web access token is present. Automatic renewal requires an established Customer Web refresh token and the `GoPayCustomerRefresh` constructor option.
+Use `customer := client.GopayCustomer()`. Balance, earnings, recipient, and transfer operations require `client.Tokens.GoPayCustomer.AccessToken`. The library rejects these calls before submission if no Customer Web access token is present. Automatic renewal requires the `GoPayCustomerRefresh` constructor option and a usable refresh token.
 
 The **initial** Customer Web credential exchange uses the GoPay Merchant App **refresh token**; `ConnectWalletIdentity` uses the GoPay Merchant App **access token**. Keep these token families distinct. For the exchange, your application supplies its authorized client ID, client secret, and external-user token, such as values stored in an environment-backed secret manager.
 
@@ -795,7 +795,7 @@ saveCustomerTokens(customerSession.Data.AccessToken, customerSession.Data.Refres
 if customerSession.Data.DeviceToken != "" { saveWebDeviceToken(customerSession.Data.DeviceToken) }
 ```
 
-For **later renewal**, use the latest Customer Web refresh token rather than falling back to the merchant token:
+For an **app-initiated later renewal**, use the latest Customer Web refresh token:
 
 ```go
 if client.Tokens.GoPayCustomer.RefreshToken == "" {
@@ -814,7 +814,7 @@ saveCustomerTokens(renewed.Data.AccessToken, renewed.Data.RefreshToken)
 
 `saveCustomerTokens` and `saveWebDeviceToken` are **application functions**, not exported SDK operations. The client replaces its in-memory Customer Web access and refresh tokens, preserves the current identity token, and updates its general and web device credentials if a new device token is returned. The method submits **exactly** `request.Token`; it does not decide the intended token family for you.
 
-Automatic renewal is not a replacement for this first exchange. Configure `GoPayCustomerRefresh` during construction, complete the first exchange, persist the returned Customer Web tokens, and then let later authenticated business operations renew when eligible.
+Configure `GoPayCustomerRefresh` during construction, complete the first exchange, and persist the returned Customer Web tokens. Later authenticated operations can renew when the provider reports an expired access token. Set `GoPayCustomerRefresh.RecreateFromMerchant` to allow a replacement session from an available Merchant App refresh token when the Customer Web refresh token is missing or the auth service rejects it with HTTP `400` or `401`. The terminal example enables this option.
 
 ### 6.2 `ConnectWalletIdentity(request, options...)` — link the Customer Web identity
 
@@ -1305,143 +1305,52 @@ Omitting `IdentityToken` (`nil`) **retains the existing identity token**. Supply
 
 ### 7.8 Virtual-account top-up: create an order and read its instructions
 
-The VA top-up methods use the GoPay Customer credentials and Customer Web
-headers already held by `client.GopayCustomer()`. The channel listing and
-transfer/order routes use `CustomerIdentityBaseURL` (`customer.gopayapi.com`);
-recipient lookup uses the existing Customer Web host. Response `Data` remains
-the complete provider JSON value.
+The top-up flow runs on `customer-web.gopayapi.com` (the configured Customer Web
+base URL). The SDK returns provider data intact.
 
-| Method | Signature | Input and result |
-| --- | --- | --- |
-| `ListTopupChannels` | `() (CustomerResponse, error)` | Lists top-up channel choices and destination context. |
-| `FindTopupRecipient` | `(phoneNumber string) (CustomerResponse, error)` | Resolves an Indonesian phone number and returns the full profile response. |
-| `GetTopupSettings` | `(TopupSettingsOptions) (CustomerResponse, error)` | Requires `DestinationID`, `DestinationType`, `BankCode`, and digits-only `PhoneNumber`. |
-| `GetTopupFee` | `(TopupFeeOptions) (CustomerResponse, error)` | Requires destination values, `CompanyCode`, `BankCode`, and a positive safe-integer amount. |
-| `CreateTopup` | `(TopupOptions) (CustomerResponse, error)` | Requires `PhoneNumber`, positive safe-integer `Amount`, and channel-token `BankCode`; accepts optional `IdempotencyKey`. |
-| `GetTopupOrderHistory` | `(...int) (CustomerResponse, error)` | Optional limit from 1 to 100; defaults to 20. |
-| `GetTopupOrderStatus` | `(paymentID string) (CustomerResponse, error)` | Reads order details for one payment ID. |
+| Method | Use |
+| --- | --- |
+| `ListTopupChannels()` | List the VA provider catalogue (`data.section_items`). |
+| `FindTopupRecipient(phoneNumber)` | Resolve the top-up recipient. |
+| `ListTopupFundingSources(phoneNumber, amount)` | List funding methods for the recipient and exact IDR amount. |
+| `GetTopupSettings(options)` | Read the limits for the destination, channel, and recipient. |
+| `GetTopupFee(options)` | Read the fee for the destination, channel, and amount. |
+| `CreateTopup(options)` | Resolve the destination, check limits and fees, and submit a VA order. |
+| `GetTopupOrderStatus(paymentID)` | Read status and instructions for a specific order. |
+
+Use the recipient and amount-specific funding response to pick an available VA
+bank code. The terminal example reads the bank options from the provider
+response. `CreateTopup` resolves the preferred `CUSTOMER_TOPUP` destination
+and checks the amount before submitting.
 
 ```go
-func appendProviderRows(value any, path string, rows *[][2]string) {
-    switch item := value.(type) {
-    case map[string]any:
-        keys := make([]string, 0, len(item))
-        for key := range item { keys = append(keys, key) }
-        sort.Strings(keys)
-        if len(keys) == 0 { *rows = append(*rows, [2]string{path, "{}"}); return }
-        for _, key := range keys { appendProviderRows(item[key], path+"."+key, rows) }
-    case []any:
-        if len(item) == 0 { *rows = append(*rows, [2]string{path, "[]"}); return }
-        for index, entry := range item {
-            appendProviderRows(entry, fmt.Sprintf("%s[%d]", path, index), rows)
-        }
-    case nil:
-        *rows = append(*rows, [2]string{path, "null"})
-    default:
-        *rows = append(*rows, [2]string{path, fmt.Sprint(item)})
-    }
-}
-
-func renderCustomerResponse(response gma.CustomerResponse) error {
-    encoded, err := json.Marshal(response)
-    if err != nil { return err }
-    decoder := json.NewDecoder(bytes.NewReader(encoded))
-    decoder.UseNumber()
-    var value any
-    if err := decoder.Decode(&value); err != nil { return err }
-    rows := make([][2]string, 0)
-    appendProviderRows(value, "response", &rows)
-    for _, row := range rows { fmt.Printf("%s: %s\n", row[0], row[1]) }
-    return nil
-}
-
-channels, err := customer.ListTopupChannels()
+funding, err := customer.ListTopupFundingSources(phoneNumber, amount)
 if err != nil { return err }
-if err := renderCustomerResponse(channels); err != nil { return err }
-if !channels.Success { return fmt.Errorf("VA channels unavailable") }
-// The example picker selects a VA tile's selected_id from this full response.
-selectedChannelToken := selectedChannelTokenChosenByUser
-
-recipient, err := customer.FindTopupRecipient(phoneNumberSelectedByUser)
-if err != nil { return err }
-if err := renderCustomerResponse(recipient); err != nil { return err }
-if !recipient.Success { return fmt.Errorf("GoPay recipient unavailable") }
-var recipientData struct {
-    Name *string `json:"name"`
-    KYCName *string `json:"kyc_name"`
-    PhoneNumber *string `json:"phone_number"`
-}
-if err := json.Unmarshal(recipient.Data, &recipientData); err != nil { return err }
-if recipientData.Name == nil || recipientData.KYCName == nil || recipientData.PhoneNumber == nil {
-    return fmt.Errorf("recipient response omitted documented fields")
-}
-recipientName := *recipientData.Name
-if strings.TrimSpace(recipientName) == "" { recipientName = *recipientData.KYCName }
-recipientPhone := *recipientData.PhoneNumber
-if strings.TrimSpace(recipientName) == "" || strings.TrimSpace(recipientPhone) == "" {
-    return fmt.Errorf("recipient details are incomplete")
-}
-// Confirm recipientName and recipientPhone before creating the top-up.
+if !funding.Success { return fmt.Errorf("VA funding methods unavailable") }
+// Display funding.Data and let the user choose an available VA bank code.
 
 created, err := customer.CreateTopup(gma.TopupOptions{
-    PhoneNumber: phoneNumberSelectedByUser,
-    Amount: 50_000,
-    BankCode: selectedChannelToken,
+    PhoneNumber: phoneNumber,
+    Amount: amount,
+    BankCode: selectedBankCode,
 })
 if err != nil { return err }
-if err := renderCustomerResponse(created); err != nil { return err }
 if !created.Success { return fmt.Errorf("VA order was not accepted") }
-var createdData struct { PaymentID string `json:"payment_id"` }
-if err := json.Unmarshal(created.Data, &createdData); err != nil { return err }
-if strings.TrimSpace(createdData.PaymentID) == "" {
-    return fmt.Errorf("create response omitted payment_id")
-}
 
-var order gma.CustomerResponse
-for attempt := 0; attempt < 3; attempt++ {
-    order, err = customer.GetTopupOrderStatus(createdData.PaymentID)
-    if err == nil { break }
-    var apiError *gma.GMAAPIError
-    if !errors.As(err, &apiError) || apiError.Status != http.StatusNotFound || attempt == 2 {
-        return err
-    }
-    time.Sleep(2 * time.Second)
+var order struct {
+    PaymentID string `json:"payment_id"`
+    VANumber string `json:"va_number"`
 }
-if err := renderCustomerResponse(order); err != nil { return err }
-if !order.Success { return fmt.Errorf("VA order details are unavailable") }
-var orderData struct {
-    PaymentID json.RawMessage `json:"payment_id"`
-    Status *string `json:"status"`
-}
-if err := json.Unmarshal(order.Data, &orderData); err != nil { return err }
-if orderData.Status == nil { return fmt.Errorf("provider response omitted status") }
-if len(orderData.PaymentID) > 0 {
-    var returnedPaymentID string
-    if err := json.Unmarshal(orderData.PaymentID, &returnedPaymentID); err != nil { return err }
-    if returnedPaymentID != createdData.PaymentID { return fmt.Errorf("order payment_id mismatch") }
-}
-
-history, err := customer.GetTopupOrderHistory()
-if err != nil { return err }
-if err := renderCustomerResponse(history); err != nil { return err }
-if !history.Success { return fmt.Errorf("top-up order history is unavailable") }
+if err := json.Unmarshal(created.Data, &order); err != nil { return err }
+if order.PaymentID == "" { return fmt.Errorf("create response omitted payment_id") }
+// Display created.Data. When order.VANumber is present it includes the payment
+// instructions. GetTopupOrderStatus(order.PaymentID) reads the live status.
 ```
 
-`CreateTopup` resolves the recipient, reads channel context, checks settings and
-amount limits, reads the fee, then posts the VA order. `ListTopupChannels` is
-available when an application needs to show channel choices before creation;
-the create method loads that context again. Pass a stable caller-owned
-`IdempotencyKey` when retrying an uncertain create. When omitted, the SDK makes
-one for that create call; it does not retry after a timeout. Order details can
-take time to appear after creation. The example retries only a `404`, at most
-twice after the first read, with a two-second gap. The SDK does not repeat
-order-status reads to wait for an order; each call uses the normal customer
-session refresh behavior.
-
-The lower-level methods `FindTopupRecipient`, `GetTopupSettings`, and
-`GetTopupFee` expose their complete responses for applications that need to
-present each preparation step. The full wire contract is in
-[the VA top-up API reference](../api/va-topup.md).
+Keep a stable idempotency key when reconciling an uncertain create. The SDK
+generates one when omitted. Creation responses may contain `va_number` and
+`va_expire_at`. The example opens detail by `payment_id`, including when the
+create response omits the VA number. See the [VA top-up contract](../api/va-topup.md).
 
 ---
 
@@ -1686,11 +1595,13 @@ Every network operation returns an additional Go `error`. For a result with `Suc
 
 ### Automatic expired-session recovery
 
-Authenticated business operations recognize **only** a provider refusal with status `401` and the exact message `Invalid/Expired token`. The client renews the relevant stored session and repeats the same operation **once** using updated credentials. Merchant App uses `RefreshMerchantSession`; GoBiz uses `RefreshSession`; Customer Web uses `RefreshWalletSession` with the configured `GoPayCustomerRefresh` values and the latest **Customer Web** refresh token. The first Customer Web exchange is never automatic and must use the merchant refresh token explicitly.
+Authenticated business operations recognize **only** a provider refusal with status `401` and the exact message `Invalid/Expired token`. The client renews the relevant stored session and repeats the same operation **once** using updated credentials. Merchant App uses `RefreshMerchantSession`; GoBiz uses `RefreshSession`; Customer Web uses `RefreshWalletSession` with the configured `GoPayCustomerRefresh` values and the latest **Customer Web** refresh token. With `RecreateFromMerchant` enabled, Customer Web can fall back to the Merchant App refresh token as described in section 6.1.
 
 When identity linking is retried, only the merchant token inside `Metadata["token"]` is updated. Other request data remains the same. Concurrent expired requests belonging to the same service coordinate one renewal attempt. The timeout applies **to each individual network operation**, including renewal and retry; a complete workflow may therefore last longer than one timeout interval.
 
-When Customer Web refresh configuration is absent, the refresh token is absent, or a different refusal occurs, the library returns the original failure rather than inventing an alternative recovery path. Other `401` messages, permission denials, validation failures, timeouts, and service errors are not automatically replayed. The persistent owner-linked account access case described in section 6 can share the same `401` message and therefore can cause a single renewal/retry before the issue becomes visible to the caller.
+The persistent owner-linked account access case described in section 6 can share the same `401` message and therefore can cause a single renewal/retry before the issue becomes visible to the caller.
+
+Before sending a VA top-up request, the Go client renews a stored identity JWT whose `exp` claim has passed by calling `ConnectWalletIdentity`. Listing VA providers (`GET /v1/customer/payment-options/va-providers`) retries once after one second on `500 GoPay-900`, `502`, `503`, or `504`. A 5xx response to order creation does not trigger this retry.
 
 ### Distinguish invalid input from a provider refusal
 
@@ -1738,7 +1649,6 @@ Unlike the TypeScript interface, `GMAAPIError` in Go is a **concrete struct impl
 | `VerifyBankRecipient` | Nonblank bank code and account number. |
 | `FindGoPayRecipient` | Nonblank phone; 8–15 digits after filtering punctuation. |
 | `CreateTopup` | Positive whole-IDR safe integer and nonblank virtual-account channel token; service amount limits also apply. |
-| `GetTopupOrderHistory` | At most one limit; the default is 20 and the supported range is 1–100. |
 | `GetTopupOrderStatus` | Nonblank payment ID. |
 | `StartSignIn`, `SignIn` | Nonblank email; `SignIn` additionally requires a nonblank password. |
 | `RefreshMerchantSession`, GoBiz `RefreshSession` | Existing service-specific refresh token is required. |
@@ -1810,11 +1720,11 @@ The library exposes **52 service operations**: 23 for Merchant App, 24 for Custo
 | `FindGoPayRecipient` | [6.11](#611-findgopayrecipientrequest--find-a-gopay-account-by-phone) |
 | `UseCredentials` | [7.7](#77-usecredentialstokens--restore-customer-web-credentials) |
 | `ListTopupChannels` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
+| `ListTopupFundingSources` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
 | `FindTopupRecipient` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
 | `GetTopupSettings` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
 | `GetTopupFee` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
 | `CreateTopup` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
-| `GetTopupOrderHistory` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
 | `GetTopupOrderStatus` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
 
 ### `client.GobizWeb()` — 5 operations

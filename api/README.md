@@ -40,7 +40,7 @@ Routes that are not listed in the [endpoint index](api.md) are outside this cont
 | ------------------ | ------------------------------------ | ----------------------------------------------------------------------- |
 | GoPay Merchant App | `https://gopaymerchant.midtrans.com` | Signed device headers and a bearer access token on authenticated routes |
 | GoPay App Web      | `https://customer-web.gopayapi.com`  | GoPay App Web bearer access token and optional `X-Identity-Token`       |
-| GoPay Customer VA top-up | `https://customer.gopayapi.com` | Existing GoPay Customer Web header profile and credentials              |
+| GoPay Customer VA top-up | `https://customer-web.gopayapi.com` | Existing GoPay Customer Web header profile and credentials              |
 | GoBiz Web          | `https://api.gobiz.co.id`            | Separate GoID bearer token for journals                                 |
 
 Supporting services (not application surfaces):

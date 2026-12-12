@@ -896,8 +896,10 @@ Automatic renewal does not perform the initial exchange. Configure
 exchange with the GoPay Merchant App refresh token, and persist the resulting
 GoPay Customer Web access and refresh tokens. Later authenticated operations
 use the latest stored GoPay Customer Web refresh token for automatic renewal.
-The client never substitutes the GoPay Merchant App refresh token in this
-step.
+Set `gopayCustomerRefresh.recreateFromMerchant` to allow a replacement
+session from the Merchant App refresh token when the Customer Web refresh
+token is missing or its exchange returns HTTP `400` or `401`. The terminal
+example enables this option.
 
 ### 6.2 `connectWalletIdentity(options)` — connect the GoPay Customer Web identity
 
@@ -1534,107 +1536,43 @@ Omitting `identityToken` preserves the current identity value. This is an in-mem
 
 ### 7.8 Virtual-account top-up: create an order and read its instructions
 
-The methods use the existing `client.tokens.gopayCustomer` credentials and
-Customer Web header profile. The listing and transfer/order routes go to
-`customer.gopayapi.com`; recipient lookup uses `customer-web.gopayapi.com`.
-Responses are returned intact, including provider fields not described by the
-SDK's convenience types.
+The top-up flow runs on `customer-web.gopayapi.com` (the configured Customer Web
+base URL). The SDK returns provider data intact.
 
-| Method | Input | Result |
-| --- | --- | --- |
-| `listTopupChannels()` | None | Complete channel and destination-context response. |
-| `findTopupRecipient(phoneNumber)` | Indonesian phone number | Complete recipient response. |
-| `getTopupSettings(options)` | `destinationId`, `destinationType`, `bankCode`, digits-only `phoneNumber` | Complete settings response. |
-| `getTopupFee(options)` | `destinationId`, `destinationType`, `companyCode`, `bankCode`, positive safe-integer `amount` | Complete fee response. |
-| `createTopup(options)` | `phoneNumber`, positive whole-IDR `amount`, channel-token `bankCode`, optional `idempotencyKey` | Complete create response. |
-| `getTopupOrderHistory(limit?)` | Optional integer from 1 to 100; defaults to 20 | Complete order-history response. |
-| `getTopupOrderStatus(paymentId)` | Payment ID | Complete order details and any provider payment instructions. |
+| Method | Use |
+| --- | --- |
+| `listTopupChannels()` | List the VA provider catalogue (`data.section_items`). |
+| `findTopupRecipient(phoneNumber)` | Resolve the top-up recipient. |
+| `listTopupFundingSources(phoneNumber, amount)` | List funding methods for the recipient and exact IDR amount. |
+| `getTopupSettings(options)` | Read the limits for the destination, channel, and recipient. |
+| `getTopupFee(options)` | Read the fee for the destination, channel, and amount. |
+| `createTopup(options)` | Resolve the destination, check limits and fees, and submit a VA order. |
+| `getTopupOrderStatus(paymentId)` | Read status and instructions for a specific order. |
+
+Use the recipient and amount-specific funding response to pick an available VA
+bank code. The terminal example reads the bank options from the provider
+response. `createTopup` resolves the preferred `CUSTOMER_TOPUP` destination
+and checks the amount before submitting.
 
 ```js
-function providerResponseRows(value, path = "response", rows = []) {
-  if (value !== null && typeof value === "object") {
-    if (Array.isArray(value)) {
-      if (value.length === 0) rows.push([path, "[]"]);
-      else value.forEach((entry, index) =>
-        providerResponseRows(entry, `${path}[${index}]`, rows));
-    } else {
-      const entries = Object.entries(value);
-      if (entries.length === 0) rows.push([path, "{}"]);
-      else for (const [key, entry] of entries)
-        providerResponseRows(entry, `${path}.${key}`, rows);
-    }
-  } else {
-    rows.push([path, value === null ? "null" : String(value)]);
-  }
-  return rows;
-}
-const renderProviderResponse = (response) =>
-  providerResponseRows(response).map(([key, value]) => `${key}: ${value}`).join("\n");
-
-const customer = client.GopayCustomer();
-const channels = await customer.listTopupChannels();
-console.log(renderProviderResponse(channels));
-if (!channels.success) throw new Error("VA channels unavailable");
-// Use the selected VA tile's selected_id channel token from the landing response.
-const selectedChannelToken = selectedChannelTokenChosenByUser;
-
-const recipient = await customer.findTopupRecipient(phoneNumberSelectedByUser);
-console.log(renderProviderResponse(recipient));
-if (!recipient.success) throw new Error("GoPay recipient unavailable");
-const recipientData = recipient.data;
-const recipientName = recipientData.name.trim() ? recipientData.name : recipientData.kyc_name;
-const recipientPhone = recipientData.phone_number;
-if (!recipientName.trim() || !recipientPhone.trim()) throw new Error("Recipient details are incomplete");
-// Show the resolved name and number and obtain user confirmation before creating.
+const funding = await customer.listTopupFundingSources(phoneNumber, amount);
+if (!funding.success) throw new Error("VA funding methods unavailable");
+// Display funding.data and let the user choose an available VA bank code.
 
 const created = await customer.createTopup({
-  phoneNumber: phoneNumberSelectedByUser,
-  amount: 50000, // whole IDR
-  bankCode: selectedChannelToken,
+  phoneNumber,
+  amount,
+  bankCode: selectedBankCode,
 });
-console.log(renderProviderResponse(created));
 if (!created.success) throw new Error("VA order was not accepted");
-const paymentId = created.data.payment_id;
-if (typeof paymentId !== "string" || !paymentId.trim())
-  throw new Error("Create response omitted payment_id");
-
-let order;
-for (let attempt = 0; attempt < 3; attempt++) {
-  try {
-    order = await customer.getTopupOrderStatus(paymentId);
-    break;
-  } catch (error) {
-    if (attempt === 2 || error?.status !== 404) throw error;
-    await new Promise((resolve) => setTimeout(resolve, 2000));
-  }
-}
-console.log(renderProviderResponse(order));
-if (!order.success) throw new Error("VA order details are unavailable");
-const orderData = order.data;
-const status = orderData.status;
-if (typeof status !== "string") throw new Error("Provider response omitted string status");
-if (orderData.payment_id !== undefined && typeof orderData.payment_id !== "string")
-  throw new Error("Provider returned a non-string payment_id");
-if (orderData.payment_id !== undefined && orderData.payment_id !== paymentId)
-  throw new Error("Order detail payment_id does not match the requested payment_id");
-
-const history = await customer.getTopupOrderHistory();
-console.log(renderProviderResponse(history));
-if (!history.success) throw new Error("Top-up order history is unavailable");
-if (!Array.isArray(history.data.in_progress) || !Array.isArray(history.data.completed))
-  throw new Error("Provider returned an unexpected order-history shape");
+// Display created.data. When va_number is present it includes the payment
+// instructions. getTopupOrderStatus(paymentId) reads the live status.
 ```
 
-`createTopup` resolves the recipient, reads landing context, validates the
-amount against the returned limits, reads the fee, and posts the order. The
-channel list is fetched again as part of creation. It accepts an optional
-caller-supplied `idempotencyKey`; otherwise one UUID is generated for the
-create request. It does not replay a timed-out create. Order details may take
-time to appear; the example retries only a `404`, at most twice after the first
-read, with a two-second gap. The SDK does not repeat order-status reads to wait
-for an order; each call uses the normal customer session refresh behavior. The lower-level
-`findTopupRecipient`, `getTopupSettings`, and `getTopupFee` methods return their
-complete provider responses. See the [VA top-up wire contract](../../api/va-topup.md).
+Keep a stable idempotency key when reconciling an uncertain create. The SDK
+generates one when omitted. Creation responses may contain `va_number` and
+`va_expire_at`. The example opens detail by `payment_id`, including when the
+create response omits the VA number. See the [VA top-up contract](../../api/va-topup.md).
 
 ---
 
@@ -2025,11 +1963,11 @@ individually in [Choose a service group](#choose-a-service-group).
 | `findGoPayRecipient` | [6.11](#611-findgopayrecipientrequest--find-a-gopay-account-by-phone) |
 | `useCredentials` | [7.7](#77-usecredentialstokens--restore-gopay-customer-web-credentials) |
 | `listTopupChannels` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
+| `listTopupFundingSources` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
 | `findTopupRecipient` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
 | `getTopupSettings` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
 | `getTopupFee` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
 | `createTopup` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
-| `getTopupOrderHistory` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
 | `getTopupOrderStatus` | [7.8](#78-virtual-account-top-up-create-an-order-and-read-its-instructions) |
 
 ### `client.GobizWeb()` — 5 operations

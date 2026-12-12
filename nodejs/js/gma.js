@@ -881,6 +881,8 @@ class GopayClient {
                 throw this.createResponseError(httpResponse, errorBody, "POST", url, "customer-auth");
             }
             const response = (await httpResponse.json());
+            if (!response.data?.access_token || !response.data?.refresh_token)
+              throw new Error("GoPay Customer Web token response omitted access_token or refresh_token");
             const previousAccessToken = this.tokens.gopayCustomer.accessToken;
             const previousRefreshToken = this.tokens.gopayCustomer.refreshToken;
             this.tokens.gopayCustomer.accessToken = response.data.access_token;
@@ -949,9 +951,11 @@ class GopayClient {
                 throw this.createResponseError(httpResponse, errorBody, "POST", url, "customer-identity");
             }
             const endpointResponse = (await httpResponse.json());
+            const identityToken = endpointResponse.data?.action?.value?.headers_data?.["x-identity-token"];
+            if (!identityToken)
+              throw new Error("GoPay Customer Web identity response omitted x-identity-token");
             const previousIdentityToken = this.tokens.gopayCustomer.identityToken;
-            this.tokens.gopayCustomer.identityToken =
-                endpointResponse.data.action.value.headers_data["x-identity-token"];
+            this.tokens.gopayCustomer.identityToken = identityToken;
             if (previousIdentityToken !== this.tokens.gopayCustomer.identityToken) {
                 this.ev.emit("gopay_customer:identity_token:update", this.tokens.gopayCustomer.identityToken);
                 this.ev.emit("gopay_customer:token:update", this.tokens.gopayCustomer.accessToken, this.tokens.gopayCustomer.refreshToken, this.tokens.gopayCustomer.identityToken);
@@ -1469,6 +1473,24 @@ class GopayClient {
             return value;
         };
         const requestTopup = async (method, url, body = "", idempotencyKey = "") => {
+            const identityParts = this.tokens.gopayCustomer.identityToken.split(".");
+            if (this.tokens.gopayCustomer.accessToken && url.pathname !== "/v1/users/p2p-profile" &&
+                        identityParts.length === 3) {
+                  let expiresAt;
+                  try {
+                        const claims = JSON.parse(Buffer.from(identityParts[1], "base64url").toString("utf8"));
+                        expiresAt = claims?.exp;
+                  } catch {
+                        // Opaque identity tokens have no locally readable expiry.
+                  }
+                  if (typeof expiresAt === "number" && expiresAt !== 0 && Date.now() >= expiresAt * 1000) {
+                        if (!this.tokens.gma.accessToken)
+                              throw new Error("GoPay Merchant access token is required to renew the expired GoPay Customer Web identity");
+                        await connectWalletIdentity({
+                              request: { metadata: { token: this.tokens.gma.accessToken }, additionalData: null },
+                        });
+                  }
+            }
             const requestAccessToken = this.tokens.gopayCustomer.accessToken;
             const makeHeaders = () => {
                 const headers = this.customerWebHeaders(method, url, body, false);
@@ -1493,10 +1515,20 @@ class GopayClient {
             return (await httpResponse.json());
         };
         const listTopupChannels = async () => {
-            const url = new URL("/v2/transfers/landing-page", this.customerIdentityBaseUrl + "/");
-            url.searchParams.set("type", "topup");
-            return requestTopup("GET", url);
+              const url = new URL("/v1/customer/payment-options/va-providers", this.customerWebBaseUrl + "/");
+              try {
+                    return await requestTopup("GET", url);
+              } catch (error) {
+                    const failure = error;
+                    if (failure?.service !== "customer-web" || failure.url !== url.toString() ||
+                                !(failure.status === 500 && failure.code === "GoPay-900" || [502, 503, 504].includes(failure.status ?? 0))) {
+                          throw error;
+                    }
+                    await new Promise((resolve) => setTimeout(resolve, 1000));
+                    return requestTopup("GET", url);
+              }
         };
+
         const findTopupRecipient = async (phoneNumber) => {
             if (!phoneNumber.trim())
                 throw new TypeError("phoneNumber is required");
@@ -1512,6 +1544,43 @@ class GopayClient {
             url.searchParams.set("phone_number", normalizedPhone);
             return requestTopup("GET", url);
         };
+        const findTopupDestination = async (phoneNumber) => {
+              const digits = phoneNumber.replace(/\D/g, "");
+              if (!/^\d{8,15}$/.test(digits))
+                    throw new TypeError("phoneNumber must be an Indonesian mobile number");
+              const profile = await findTransferRecipient({
+                    beneficiaryIdentifier: "0" + digits.replace(/^62/, "").replace(/^0/, ""),
+                    beneficiaryType: "BENEFICIARY_PHONE_NO",
+                    beneficiaryName: "gopay",
+              });
+              if (!profile.success)
+                    throw new Error("top-up beneficiary profile was not successful");
+              const destination = profile.data?.preferred_destination;
+              if (destination?.intent !== "CUSTOMER_TOPUP" || !destination.id ||
+                          !destination.id_type || !destination.account_id || !destination.company_code)
+                    throw new Error("beneficiary profile did not provide a GoPay top-up destination");
+              return {
+                    id: destination.id,
+                    id_type: destination.id_type,
+                    account_id: destination.account_id,
+                    company_code: destination.company_code,
+                    intent: destination.intent,
+              };
+        };
+
+        const listTopupFundingSources = async (phoneNumber, amount) => {
+              if (!Number.isSafeInteger(amount) || amount <= 0)
+                    throw new TypeError("amount must be a positive whole IDR value");
+              const destination = await findTopupDestination(phoneNumber);
+              return listTransferFundingSources({
+                    intent: destination.intent,
+                    amount,
+                    destinationType: "DESTINATION_ACCOUNT_ID",
+                    accountId: destination.account_id,
+                    companyCode: destination.company_code,
+              });
+        };
+
         const getTopupSettings = async (options) => {
             if (!options.destinationId.trim())
                 throw new TypeError("destinationId is required");
@@ -1521,7 +1590,7 @@ class GopayClient {
                 throw new TypeError("bankCode is required");
             if (!options.phoneNumber.trim())
                 throw new TypeError("phoneNumber is required");
-            const url = new URL("/v1/transfers/settings", this.customerIdentityBaseUrl + "/");
+            const url = new URL("/v1/transfers/settings", this.customerWebBaseUrl + "/");
             const query = [
                 ["flow", "UMT"],
                 ["dest_id", options.destinationId],
@@ -1547,7 +1616,7 @@ class GopayClient {
                 throw new TypeError("companyCode is required");
             if (!Number.isSafeInteger(options.amount) || options.amount <= 0)
                 throw new TypeError("amount must be a positive safe integer");
-            const url = new URL("/v1/transfers/fee", this.customerIdentityBaseUrl + "/");
+            const url = new URL("/v1/transfers/fee", this.customerWebBaseUrl + "/");
             const query = [
                 ["source_method", "VIRTUAL_ACCOUNT"],
                 ["payment_option_token", options.bankCode.trim().toLowerCase()],
@@ -1577,16 +1646,9 @@ class GopayClient {
             const beneficiaryId = requireTopupString(recipientData.phone_number, "recipient.data.phone_number").replace(/\D/g, "");
             if (!recipientName.trim() || !beneficiaryId)
                 throw new Error("top-up recipient response omitted name or phone_number");
-            const landing = await listTopupChannels();
-            if (!landing.success)
-                throw new Error("top-up landing request was not successful");
-            const landingData = requireTopupRecord(landing.data, "landing.data");
-            const destinationContext = requireTopupRecord(landingData.destination_context, "landing.data.destination_context");
-            const destinationId = requireTopupString(destinationContext.destination_id, "landing.data.destination_context.destination_id");
-            const destinationType = requireTopupString(destinationContext.destination_id_type, "landing.data.destination_context.destination_id_type");
-            const companyCode = requireTopupString(destinationContext.company_code, "landing.data.destination_context.company_code");
-            if (!destinationId.trim() || !destinationType.trim() || !companyCode.trim())
-                throw new Error("top-up landing response omitted destination_context fields");
+            const { id: destinationId, id_type: destinationType, company_code: companyCode } =
+              await findTopupDestination(beneficiaryId);
+
             const settings = await getTopupSettings({
                 destinationId,
                 destinationType,
@@ -1634,21 +1696,14 @@ class GopayClient {
                 },
             });
             const idempotencyKey = options.idempotencyKey?.trim() || crypto.randomUUID();
-            const url = new URL("/v1/transfers", this.customerIdentityBaseUrl + "/");
+            const url = new URL("/v1/transfers", this.customerWebBaseUrl + "/");
             return requestTopup("POST", url, body, idempotencyKey);
         };
-        const getTopupOrderHistory = async (limit = 20) => {
-            if (!Number.isInteger(limit) || limit < 1 || limit > 100)
-                throw new RangeError("limit must be between 1 and 100");
-            const url = new URL("/v2/users/order-history", this.customerIdentityBaseUrl + "/");
-            url.searchParams.set("country_code", "ID");
-            url.searchParams.set("limit", String(limit));
-            return requestTopup("GET", url);
-        };
         const getTopupOrderStatus = async (paymentId) => {
-            if (!paymentId.trim())
+            paymentId = paymentId.trim();
+          if (!paymentId)
                 throw new TypeError("paymentId is required");
-            const url = new URL(`/v2/users/order-history/${encodeURIComponent(paymentId)}/details`, this.customerIdentityBaseUrl + "/");
+            const url = new URL(`/v2/users/order-history/${encodeURIComponent(paymentId)}/details`, this.customerWebBaseUrl + "/");
             url.searchParams.set("country_code", "ID");
             return requestTopup("GET", url);
         };
@@ -1696,11 +1751,11 @@ class GopayClient {
             verifyBankRecipient,
             findGoPayRecipient,
             listTopupChannels,
+            listTopupFundingSources,
             findTopupRecipient,
             getTopupSettings,
             getTopupFee,
             createTopup,
-            getTopupOrderHistory,
             getTopupOrderStatus,
             useCredentials,
         };
@@ -1892,10 +1947,9 @@ class GopayClient {
      * cannot race the same rotating refresh token. A request made with older
      * access credentials reuses values already rotated by another call.
      *
-     * GoPay Customer Web renewal requires explicit client credentials in the
-     * constructor and always uses its latest stored refresh token. It never
-     * falls back to the GoPay Merchant App refresh token; a persistent 401 after
-     * one retry remains the endpoint's error.
+     * GoPay Customer Web uses its stored refresh token. The optional
+     * recreateFromMerchant setting allows replacement using a merchant refresh
+     * token when Customer Web has no refresh token or the auth service rejects it.
      */
     async refreshExpiredSession(response, service, requestAccessToken) {
         if (response.status !== 401)
@@ -1931,23 +1985,34 @@ class GopayClient {
                 return true;
             }
             const customerRefresh = this.gopayCustomerRefresh;
-            if (!customerRefresh)
-                return false;
-            if (!this.tokens.gopayCustomer.refreshToken)
-                return false;
+            if (!customerRefresh) return false;
+            const merchantToken = customerRefresh.recreateFromMerchant ? this.tokens.gma.refreshToken : "";
+            const token = this.tokens.gopayCustomer.refreshToken || merchantToken;
+            if (!token) return false;
+
             let refresh = this.sessionRefreshes.gopayCustomer;
             if (!refresh) {
-                const request = {
-                    client_id: customerRefresh.clientId,
-                    client_secret: customerRefresh.clientSecret,
-                    ext_user_token: customerRefresh.externalUserToken,
-                    grant_type: "refresh_token",
-                    token: this.tokens.gopayCustomer.refreshToken,
-                };
-                refresh = this.GopayCustomer()
-                    .refreshWalletSession(request)
-                    .then(() => undefined);
-                this.sessionRefreshes.gopayCustomer = refresh;
+                  const request = {
+                        client_id: customerRefresh.clientId,
+                        client_secret: customerRefresh.clientSecret,
+                        ext_user_token: customerRefresh.externalUserToken,
+                        grant_type: "refresh_token",
+                        token,
+                  };
+                  const customer = this.GopayCustomer();
+                  refresh = (async () => {
+                        try {
+                              await customer.refreshWalletSession(request);
+                        } catch (error) {
+                              const failure = error;
+                              if (!merchantToken || merchantToken === token ||
+                                          failure?.service !== "customer-auth" || (failure.status !== 400 && failure.status !== 401)) {
+                                    throw error;
+                              }
+                              await customer.refreshWalletSession({ ...request, token: merchantToken });
+                        }
+                  })();
+                  this.sessionRefreshes.gopayCustomer = refresh;
             }
             try {
                 await refresh;
@@ -2026,7 +2091,7 @@ class GopayClient {
             // listed header names.
             requestId: responseHeaders["request-id"] ||
                 responseHeaders["x-request-id"] ||
-                responseHeaders["x-correlation-id"],
+                responseHeaders["x-correlation-id"] || responseHeaders["debug-id"],
             // Keep one serviceRequestId field for either service-request header
             // spelling so callers can correlate returned errors.
             serviceRequestId: responseHeaders["service-request-id"] ||

@@ -11,6 +11,7 @@ import (
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -167,6 +168,9 @@ type GoPayCustomerRefreshCredentials struct {
 	ClientID          string
 	ClientSecret      string
 	ExternalUserToken string
+	// RecreateFromMerchant allows a merchant refresh token to replace a
+	// Customer Web session whose refresh token is missing or rejected.
+	RecreateFromMerchant bool
 }
 
 type TokenEvent struct {
@@ -573,7 +577,7 @@ func decodeResponse[T interface{}](response *http.Response, method, requestURL s
 			RateLimitReset:     parseNumber(response.Header.Get("Ratelimit-Reset")),
 			RateLimitLimit:     parseNumber(response.Header.Get("Ratelimit-Limit")),
 			RateLimitRemaining: parseNumber(response.Header.Get("Ratelimit-Remaining")),
-			RequestID:          firstNonEmpty(response.Header.Get("Request-Id"), response.Header.Get("X-Request-Id"), response.Header.Get("X-Correlation-Id")),
+			RequestID:          firstNonEmpty(response.Header.Get("Request-Id"), response.Header.Get("X-Request-Id"), response.Header.Get("X-Correlation-Id"), response.Header.Get("Debug-Id")),
 			ServiceRequestID:   firstNonEmpty(response.Header.Get("Service-Request-Id"), response.Header.Get("X-Service-Request-Id")),
 			Message:            message,
 		}
@@ -621,8 +625,12 @@ func (c *GopayClient) refreshExpiredSession(
 		_ = response.Body.Close()
 		return true, nil
 	}
-	if service == ServiceCustomerWeb && (c.gopayCustomerRefresh == nil || c.Tokens.GoPayCustomer.RefreshToken == "") {
-		return false, nil
+	if service == ServiceCustomerWeb {
+		credentials := c.gopayCustomerRefresh
+		if credentials == nil || (c.Tokens.GoPayCustomer.RefreshToken == "" &&
+			(!credentials.RecreateFromMerchant || c.Tokens.GMA.RefreshToken == "")) {
+			return false, nil
+		}
 	}
 
 	key := string(service)
@@ -646,14 +654,24 @@ func (c *GopayClient) refreshExpiredSession(
 		_, call.err = c.GMA().RefreshMerchantSession()
 	case ServiceCustomerWeb:
 		credentials := c.gopayCustomerRefresh
+		merchantRefreshToken := c.Tokens.GMA.RefreshToken
+		refreshToken := c.Tokens.GoPayCustomer.RefreshToken
+		if refreshToken == "" && credentials.RecreateFromMerchant {
+			refreshToken = merchantRefreshToken
+		}
 		request := GopayCustomerRefreshTokenRequest{
 			ClientID:     credentials.ClientID,
 			ClientSecret: credentials.ClientSecret,
 			ExtUserToken: credentials.ExternalUserToken,
 			GrantType:    "refresh_token",
-			Token:        c.Tokens.GoPayCustomer.RefreshToken,
+			Token:        refreshToken,
 		}
 		_, call.err = c.GopayCustomer().RefreshWalletSession(request)
+		if credentials.RecreateFromMerchant && merchantRefreshToken != "" &&
+			refreshToken != merchantRefreshToken && isCustomerRefreshRejected(call.err) {
+			request.Token = merchantRefreshToken
+			_, call.err = c.GopayCustomer().RefreshWalletSession(request)
+		}
 	case ServiceGoBiz:
 		_, call.err = c.GobizWeb().RefreshSession()
 	}
@@ -663,6 +681,12 @@ func (c *GopayClient) refreshExpiredSession(
 	close(call.done)
 	c.refreshMu.Unlock()
 	return call.err == nil, call.err
+}
+
+func isCustomerRefreshRejected(err error) bool {
+	var apiError *GMAAPIError
+	return errors.As(err, &apiError) && apiError.Service == ServiceCustomerAuth &&
+		(apiError.Status == http.StatusBadRequest || apiError.Status == http.StatusUnauthorized)
 }
 
 func (c *GopayClient) gmaURL(path string) string {
@@ -1261,8 +1285,7 @@ type TransferFeeOptions struct {
 }
 
 // TopupOptions describes a virtual-account top-up to a GoPay recipient.
-// Amount is expressed in whole IDR and BankCode is the channel token returned
-// by the top-up landing response.
+// Amount is expressed in whole IDR and BankCode identifies the VA channel.
 type TopupOptions struct {
 	PhoneNumber    string
 	Amount         int64
@@ -2116,6 +2139,9 @@ func (s *GoPayCustomerService) RefreshWalletSession(request GopayCustomerRefresh
 	if err = decodeResponse(response, http.MethodPost, requestURL, ServiceCustomerAuth, &result); err != nil {
 		return result, err
 	}
+	if result.Data.AccessToken == "" || result.Data.RefreshToken == "" {
+		return result, errors.New("GoPay Customer Web token response omitted access_token or refresh_token")
+	}
 	previous := s.client.Tokens.GoPayCustomer
 	s.client.Tokens.GoPayCustomer.AccessToken = result.Data.AccessToken
 	s.client.Tokens.GoPayCustomer.RefreshToken = result.Data.RefreshToken
@@ -2198,8 +2224,12 @@ func (s *GoPayCustomerService) ConnectWalletIdentity(request IdentityTokenReques
 	if err = decodeResponse(response, http.MethodPost, requestURL, ServiceCustomerIdentity, &result); err != nil {
 		return result, err
 	}
+	identityToken := result.Data.Action.Value.HeadersData.IdentityToken
+	if identityToken == "" {
+		return result, errors.New("GoPay Customer Web identity response omitted x-identity-token")
+	}
 	previous := s.client.Tokens.GoPayCustomer
-	s.client.Tokens.GoPayCustomer.IdentityToken = result.Data.Action.Value.HeadersData.IdentityToken
+	s.client.Tokens.GoPayCustomer.IdentityToken = identityToken
 	s.client.emitCustomerTokenUpdates(previous, s.client.Tokens.GoPayCustomer)
 	return result, nil
 }
@@ -3032,12 +3062,49 @@ func (s *GoPayCustomerService) FindGoPayRecipient(request ValidateGoPayAccountRe
 	return result, err
 }
 
-// requestTopupCustomer sends one top-up request with the existing GoPay
+// refreshExpiredTopupIdentity uses the JWT expiry only to schedule renewal.
+// The provider remains responsible for validating the identity token.
+func (s *GoPayCustomerService) refreshExpiredTopupIdentity() error {
+	parts := strings.Split(s.client.Tokens.GoPayCustomer.IdentityToken, ".")
+	if len(parts) != 3 {
+		return nil
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil
+	}
+	var claims struct {
+		ExpiresAt int64 `json:"exp"`
+	}
+	if json.Unmarshal(payload, &claims) != nil || claims.ExpiresAt == 0 || time.Now().Unix() < claims.ExpiresAt {
+		return nil
+	}
+	merchantToken := s.client.Tokens.GMA.AccessToken
+	if merchantToken == "" {
+		return errors.New("GoPay Merchant access token is required to renew the expired GoPay Customer Web identity")
+	}
+	tokenJSON, err := json.Marshal(merchantToken)
+	if err != nil {
+		return err
+	}
+	_, err = s.ConnectWalletIdentity(IdentityTokenRequest{
+		Metadata:       map[string]json.RawMessage{"token": tokenJSON},
+		AdditionalData: json.RawMessage("null"),
+	})
+	return err
+}
+
+// requestTopupCustomer sends a top-up request with the existing GoPay
 // Customer Web header and session-refresh behavior. Top-up routes that use the
 // customer.gopayapi.com host pass their complete URL to this helper.
 func (s *GoPayCustomerService) requestTopupCustomer(method, requestURL, body, idempotencyKey string) (CustomerResponse, error) {
 	var result CustomerResponse
 	requestAccessToken := s.client.Tokens.GoPayCustomer.AccessToken
+	if requestAccessToken != "" {
+		if err := s.refreshExpiredTopupIdentity(); err != nil {
+			return result, err
+		}
+	}
 	newRequest := func() (*http.Request, error) {
 		var requestBody io.Reader
 		if body != "" {
@@ -3083,13 +3150,25 @@ func (s *GoPayCustomerService) requestTopupCustomer(method, requestURL, body, id
 	return result, err
 }
 
-// ListTopupChannels returns the complete provider data for virtual-account
-// top-up channels and destination context.
+// ListTopupChannels returns the VA provider catalogue from Customer Web.
+// Use ListTopupFundingSources for a specific recipient and amount.
 func (s *GoPayCustomerService) ListTopupChannels() (CustomerResponse, error) {
-	requestURL := appendURLSearchParams(
-		resolveURL(s.client.customerIdentityBaseURL, "/v2/transfers/landing-page"),
-		queryParameter{name: "type", value: "topup"},
-	)
+	requestURL := s.client.customerURL("/v1/customer/payment-options/va-providers")
+	result, err := s.requestTopupCustomer(http.MethodGet, requestURL, "", "")
+	var apiError *GMAAPIError
+	if !errors.As(err, &apiError) || apiError.Service != ServiceCustomerWeb || apiError.URL != requestURL {
+		return result, err
+	}
+	switch apiError.Status {
+	case http.StatusInternalServerError:
+		if string(apiError.Code) != `"GoPay-900"` {
+			return result, err
+		}
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+	default:
+		return result, err
+	}
+	time.Sleep(time.Second)
 	return s.requestTopupCustomer(http.MethodGet, requestURL, "", "")
 }
 
@@ -3097,6 +3176,65 @@ func (s *GoPayCustomerService) ListTopupChannels() (CustomerResponse, error) {
 // Customer recipient lookup and preserves its complete response data.
 func (s *GoPayCustomerService) FindTopupRecipient(phoneNumber string) (CustomerResponse, error) {
 	return s.FindGoPayRecipient(ValidateGoPayAccountRequest{PhoneNumber: phoneNumber})
+}
+
+type topupDestination struct {
+	ID          string `json:"id"`
+	IDType      string `json:"id_type"`
+	AccountID   string `json:"account_id"`
+	CompanyCode string `json:"company_code"`
+	Intent      string `json:"intent"`
+}
+
+func (s *GoPayCustomerService) findTopupDestination(phoneNumber string) (topupDestination, error) {
+	var profile struct {
+		PreferredDestination topupDestination `json:"preferred_destination"`
+	}
+	digits := strings.Map(func(r rune) rune {
+		if r >= '0' && r <= '9' {
+			return r
+		}
+		return -1
+	}, phoneNumber)
+	local := "0" + strings.TrimPrefix(strings.TrimPrefix(digits, "62"), "0")
+	if len(digits) < 8 || len(digits) > 15 {
+		return profile.PreferredDestination, errors.New("phoneNumber must be an Indonesian mobile number")
+	}
+	company := "gopay"
+	response, err := s.FindTransferRecipient(local, BeneficiaryProfileOptions{
+		BeneficiaryType: "BENEFICIARY_PHONE_NO", BeneficiaryName: &company,
+	})
+	if err != nil {
+		return profile.PreferredDestination, err
+	}
+	if !response.Success {
+		return profile.PreferredDestination, errors.New("top-up beneficiary profile was not successful")
+	}
+	if err := json.Unmarshal(response.Data, &profile); err != nil {
+		return profile.PreferredDestination, fmt.Errorf("decode top-up beneficiary profile: %w", err)
+	}
+	destination := profile.PreferredDestination
+	if destination.Intent != "CUSTOMER_TOPUP" || destination.ID == "" || destination.IDType == "" ||
+		destination.AccountID == "" || destination.CompanyCode == "" {
+		return destination, errors.New("beneficiary profile did not provide a GoPay top-up destination")
+	}
+	return destination, nil
+}
+
+// ListTopupFundingSources returns the Customer Web payment methods for a
+// specific top-up recipient and amount.
+func (s *GoPayCustomerService) ListTopupFundingSources(phoneNumber string, amount int64) (CustomerResponse, error) {
+	if amount <= 0 || amount > 9007199254740991 {
+		return CustomerResponse{}, errors.New("amount must be a positive whole IDR value")
+	}
+	destination, err := s.findTopupDestination(phoneNumber)
+	if err != nil {
+		return CustomerResponse{}, err
+	}
+	return s.ListTransferFundingSources(SourceAccountsOptions{
+		Intent: destination.Intent, Amount: amount, DestinationType: "DESTINATION_ACCOUNT_ID",
+		AccountID: destination.AccountID, CompanyCode: destination.CompanyCode,
+	})
 }
 
 // GetTopupSettings returns provider-defined transfer limits and settings for
@@ -3115,7 +3253,7 @@ func (s *GoPayCustomerService) GetTopupSettings(options TopupSettingsOptions) (C
 		return CustomerResponse{}, fmt.Errorf("phoneNumber is required")
 	}
 	requestURL := appendURLSearchParams(
-		resolveURL(s.client.customerIdentityBaseURL, "/v1/transfers/settings"),
+		s.client.customerURL("/v1/transfers/settings"),
 		queryParameter{name: "flow", value: "UMT"},
 		queryParameter{name: "dest_id", value: options.DestinationID},
 		queryParameter{name: "dest_type", value: options.DestinationType},
@@ -3147,7 +3285,7 @@ func (s *GoPayCustomerService) GetTopupFee(options TopupFeeOptions) (CustomerRes
 		return CustomerResponse{}, fmt.Errorf("amount must be a positive safe integer")
 	}
 	requestURL := appendURLSearchParams(
-		resolveURL(s.client.customerIdentityBaseURL, "/v1/transfers/fee"),
+		s.client.customerURL("/v1/transfers/fee"),
 		queryParameter{name: "source_method", value: "VIRTUAL_ACCOUNT"},
 		queryParameter{name: "payment_option_token", value: strings.ToLower(strings.TrimSpace(options.BankCode))},
 		queryParameter{name: "destination_id", value: options.DestinationID},
@@ -3159,9 +3297,9 @@ func (s *GoPayCustomerService) GetTopupFee(options TopupFeeOptions) (CustomerRes
 	return s.requestTopupCustomer(http.MethodGet, requestURL, "", "")
 }
 
-// CreateTopup performs recipient lookup, channel context, transfer settings,
-// fee lookup, and transfer creation. The returned CustomerResponse keeps all
-// provider data in json.RawMessage.
+// CreateTopup resolves the recipient and top-up destination, checks limits
+// and fees, and creates the VA order through Customer Web. The response keeps
+// all provider data in json.RawMessage.
 func (s *GoPayCustomerService) CreateTopup(options TopupOptions) (CustomerResponse, error) {
 	var empty CustomerResponse
 	if options.Amount <= 0 || options.Amount > 9007199254740991 {
@@ -3204,32 +3342,13 @@ func (s *GoPayCustomerService) CreateTopup(options TopupOptions) (CustomerRespon
 		return empty, fmt.Errorf("top-up recipient response omitted name or phone_number")
 	}
 
-	landing, err := s.ListTopupChannels()
+	destination, err := s.findTopupDestination(*recipientData.PhoneNumber)
 	if err != nil {
 		return empty, err
 	}
-	if !landing.Success {
-		return empty, fmt.Errorf("top-up landing request was not successful")
-	}
-	var landingData struct {
-		DestinationContext struct {
-			DestinationID     string `json:"destination_id"`
-			DestinationIDType string `json:"destination_id_type"`
-			CompanyCode       string `json:"company_code"`
-		} `json:"destination_context"`
-	}
-	if err := json.Unmarshal(landing.Data, &landingData); err != nil {
-		return empty, fmt.Errorf("decode top-up landing data: %w", err)
-	}
-	destinationID := landingData.DestinationContext.DestinationID
-	destinationType := landingData.DestinationContext.DestinationIDType
-	companyCode := landingData.DestinationContext.CompanyCode
-	if strings.TrimSpace(destinationID) == "" || strings.TrimSpace(destinationType) == "" || strings.TrimSpace(companyCode) == "" {
-		return empty, fmt.Errorf("top-up landing response omitted destination_context fields")
-	}
 
 	settings, err := s.GetTopupSettings(TopupSettingsOptions{
-		DestinationID: destinationID, DestinationType: destinationType,
+		DestinationID: destination.ID, DestinationType: destination.IDType,
 		BankCode: bankCode, PhoneNumber: beneficiaryID,
 	})
 	if err != nil {
@@ -3259,8 +3378,8 @@ func (s *GoPayCustomerService) CreateTopup(options TopupOptions) (CustomerRespon
 		return empty, fmt.Errorf("amount must be between IDR %g and IDR %g", minimum, maximum)
 	}
 	fee, err := s.GetTopupFee(TopupFeeOptions{
-		DestinationID: destinationID, DestinationType: destinationType,
-		CompanyCode: companyCode, BankCode: bankCode, Amount: options.Amount,
+		DestinationID: destination.ID, DestinationType: destination.IDType,
+		CompanyCode: destination.CompanyCode, BankCode: bankCode, Amount: options.Amount,
 	})
 	if err != nil {
 		return empty, err
@@ -3281,7 +3400,7 @@ func (s *GoPayCustomerService) CreateTopup(options TopupOptions) (CustomerRespon
 	}{
 		Source: TransferSource{PaymentMethod: "VIRTUAL_ACCOUNT", PaymentOptionToken: bankCode},
 		Destination: TransferDestination{
-			ID: &destinationID, IDType: &destinationType,
+			ID: &destination.ID, IDType: &destination.IDType,
 			ReceiverID: &beneficiaryID, ReceiverType: &receiverType,
 		},
 		Amount:            TransferAmount{Value: options.Amount, Currency: "IDR"},
@@ -3295,39 +3414,19 @@ func (s *GoPayCustomerService) CreateTopup(options TopupOptions) (CustomerRespon
 	if idempotencyKey == "" {
 		idempotencyKey = randomUUID()
 	}
-	requestURL := resolveURL(s.client.customerIdentityBaseURL, "/v1/transfers")
+	requestURL := s.client.customerURL("/v1/transfers")
 	return s.requestTopupCustomer(http.MethodPost, requestURL, string(body), idempotencyKey)
-}
-
-// GetTopupOrderHistory returns provider-defined top-up order history. The
-// default limit is 20 and valid limits are 1 through 100.
-func (s *GoPayCustomerService) GetTopupOrderHistory(limit ...int) (CustomerResponse, error) {
-	n := 20
-	if len(limit) > 1 {
-		return CustomerResponse{}, fmt.Errorf("GetTopupOrderHistory accepts at most one limit")
-	}
-	if len(limit) == 1 {
-		n = limit[0]
-	}
-	if n < 1 || n > 100 {
-		return CustomerResponse{}, fmt.Errorf("limit must be between 1 and 100")
-	}
-	requestURL := appendURLSearchParams(
-		resolveURL(s.client.customerIdentityBaseURL, "/v2/users/order-history"),
-		queryParameter{name: "country_code", value: "ID"},
-		queryParameter{name: "limit", value: strconv.Itoa(n)},
-	)
-	return s.requestTopupCustomer(http.MethodGet, requestURL, "", "")
 }
 
 // GetTopupOrderStatus returns provider-defined details and payment
 // instructions for a top-up payment ID.
 func (s *GoPayCustomerService) GetTopupOrderStatus(paymentID string) (CustomerResponse, error) {
-	if strings.TrimSpace(paymentID) == "" {
+	paymentID = strings.TrimSpace(paymentID)
+	if paymentID == "" {
 		return CustomerResponse{}, fmt.Errorf("paymentID is required")
 	}
 	requestURL := appendURLSearchParams(
-		resolveURL(s.client.customerIdentityBaseURL, "/v2/users/order-history/"+encodeURIComponent(paymentID)+"/details"),
+		s.client.customerURL("/v2/users/order-history/"+encodeURIComponent(paymentID)+"/details"),
 		queryParameter{name: "country_code", value: "ID"},
 	)
 	return s.requestTopupCustomer(http.MethodGet, requestURL, "", "")

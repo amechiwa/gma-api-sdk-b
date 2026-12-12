@@ -284,6 +284,7 @@ GoBiz Web requests do not use `X-E1`, `X-SESSION-ID`, or `X-Selected-Outlet`.
 | `Request-ID`                                 | Preferred API error request ID when returned by GoTo Auth or CVS |
 | `X-Request-ID`                               | API error request ID when `Request-ID` is absent                 |
 | `X-Correlation-ID`                           | API error request ID when both request-ID headers are absent     |
+| `Debug-ID`                                   | API error request ID fallback when the other IDs are absent      |
 | `Service-Request-ID`, `X-Service-Request-ID` | Exposed separately as the service request ID                     |
 | `Retry-After`                                | Provider retry delay                                             |
 | `RateLimit-Reset`                            | Provider rate-limit reset countdown                              |
